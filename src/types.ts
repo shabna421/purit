@@ -197,6 +197,8 @@ export interface Customer {
   collected?: number;
   due?: number;
   netProfit?: number;
+  createdAt?: number;
+  created_at?: string | number;
 }
 
 export interface InventoryLocation {

@@ -153,9 +153,13 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       const { data, error } = await supabase
         .from('customers')
         .select('*')
-        .eq('orgId', orgId)
-        .order('name');
-      if (!error && data) setCustomers(data as Customer[]);
+        .eq('orgId', orgId);
+      if (!error && data) {
+        // Natural Postgres insertion order appends newest rows at the end.
+        // Reversing places the most recently added customers at the top.
+        const list = (data as Customer[]).slice().reverse();
+        setCustomers(list);
+      }
     } catch (e) {
       console.error('Error fetching customers:', e);
     }

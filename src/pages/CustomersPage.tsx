@@ -348,27 +348,25 @@ export default function CustomersPage() {
     }
   };
 
-  const filteredCustomers = customers
-    .filter(c => 
-      c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.shopName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.phone?.includes(searchTerm) ||
-      c.gstin?.toLowerCase().includes(searchTerm.toLowerCase())
-    )
-    .sort((a, b) => {
-      const balA = a.balance || 0;
-      const balB = b.balance || 0;
-      if (balA > 0 && balB > 0) {
-        return balB - balA; // Show highest due amount first
-      }
-      if (balA > 0 && balB <= 0) {
-        return -1; // Due balance goes to the top
-      }
-      if (balA <= 0 && balB > 0) {
-        return 1; // Due balance goes to the top
-      }
-      return a.name.localeCompare(b.name); // Alphabetical sort for zero balances
-    });
+  const filteredCustomers = useMemo(() => {
+    const term = searchTerm.toLowerCase().trim();
+    return customers
+      .filter((c) => 
+        c.name.toLowerCase().includes(term) ||
+        c.shopName?.toLowerCase().includes(term) ||
+        c.phone?.includes(term) ||
+        c.gstin?.toLowerCase().includes(term)
+      )
+      .sort((a, b) => {
+        const timeA = (a as any).createdAt || (a as any).created_at ? new Date((a as any).createdAt || (a as any).created_at).getTime() : null;
+        const timeB = (b as any).createdAt || (b as any).created_at ? new Date((b as any).createdAt || (b as any).created_at).getTime() : null;
+        if (timeA !== null && timeB !== null) {
+          return timeB - timeA;
+        }
+        // Preserve fetched order (most recently added customers appear first at the top)
+        return 0;
+      });
+  }, [customers, searchTerm]);
   const totalAmountToReceive = customers.reduce((sum, customer) => sum + (customer.balance || 0), 0);
 
   const openBalanceModal = (customer: Customer, action: 'collect-payment' | 'add-due' | 'write-off' = 'collect-payment') => {
