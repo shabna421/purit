@@ -11,6 +11,7 @@ import {
   InventoryLocation,
 } from '../types';
 import { isValidQuantityForUnit } from '../utils/quantity';
+import { escapeLikePattern, sortCustomersNewestFirst } from '../utils/customers';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
 
 export interface RealtimeInvoiceSnapshot {
@@ -61,14 +62,13 @@ export const saleService = {
     const { data, error } = await supabase
       .from('customers')
       .select('*')
-      .eq('orgId', orgId)
-      .order('name');
+      .ilike('orgId', escapeLikePattern(orgId));
 
     if (error) {
       console.error('Error fetching customers:', error);
       throw new Error(error.message);
     }
-    return (data || []) as Customer[];
+    return sortCustomersNewestFirst((data || []) as Customer[], { reverseInput: true });
   },
 
   async getCustomer(orgId: string, customerId: string): Promise<Customer | null> {
@@ -76,7 +76,7 @@ export const saleService = {
       .from('customers')
       .select('*')
       .eq('id', customerId)
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
     if (error) {
@@ -126,7 +126,7 @@ export const saleService = {
   async createSale(orgId: string, saleData: Omit<Sale, 'id' | 'timestamp' | 'taxAmount'>): Promise<Sale> {
     // 1. Fetch customer and org
     const [customerRes, orgRes] = await Promise.all([
-      supabase.from('customers').select('*').eq('id', saleData.customerId).eq('orgId', orgId).maybeSingle(),
+      supabase.from('customers').select('*').eq('id', saleData.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle(),
       supabase.from('organizations').select('*').eq('id', orgId).maybeSingle(),
     ]);
 
@@ -219,7 +219,7 @@ export const saleService = {
         .from('customers')
         .update({ balance: nextBalance })
         .eq('id', saleData.customerId)
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
 
       const paymentRecord: PaymentRecord = {
         id: generateId(),
@@ -372,7 +372,7 @@ export const saleService = {
       .from('customers')
       .update(stripUndefined(data))
       .eq('id', customerId)
-      .eq('orgId', orgId);
+      .ilike('orgId', escapeLikePattern(orgId));
 
     if (error) {
       console.error('Error updating customer:', error);
@@ -386,7 +386,7 @@ export const saleService = {
       .from('customers')
       .select('*')
       .eq('id', customerId)
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
     if (fetchErr || !customer) throw new Error('Customer not found');
@@ -399,7 +399,7 @@ export const saleService = {
       .from('customers')
       .delete()
       .eq('id', customerId)
-      .eq('orgId', orgId);
+      .ilike('orgId', escapeLikePattern(orgId));
 
     if (deleteErr) {
       console.error('Error deleting customer:', deleteErr);
@@ -486,7 +486,7 @@ export const saleService = {
       .from('customers')
       .select('*')
       .eq('id', data.customerId)
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
     if (custErr || !customer) {
@@ -565,7 +565,7 @@ export const saleService = {
       .from('customers')
       .update({ balance: nextBalance })
       .eq('id', data.customerId)
-      .eq('orgId', orgId);
+      .ilike('orgId', escapeLikePattern(orgId));
 
     if (refundedAmount > 0) {
       const paymentRecord: PaymentRecord = {
@@ -619,7 +619,7 @@ export const saleService = {
       .from('customers')
       .select('*')
       .eq('id', data.customerId)
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
     if (fetchErr || !customer) throw new Error('Customer not found');
@@ -651,7 +651,7 @@ export const saleService = {
       .from('customers')
       .update({ balance: nextBalance })
       .eq('id', data.customerId)
-      .eq('orgId', orgId);
+      .ilike('orgId', escapeLikePattern(orgId));
 
     const paymentRecord: PaymentRecord = {
       id: generateId(),
@@ -717,8 +717,8 @@ export const saleService = {
     const previousOutstanding = Math.max(sale.totalAmount - sale.paidAmount, 0);
 
     const [customerRes, nextCustomerRes, orgRes] = await Promise.all([
-      supabase.from('customers').select('*').eq('id', sale.customerId).eq('orgId', orgId).maybeSingle(),
-      supabase.from('customers').select('*').eq('id', data.customerId).eq('orgId', orgId).maybeSingle(),
+      supabase.from('customers').select('*').eq('id', sale.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle(),
+      supabase.from('customers').select('*').eq('id', data.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle(),
       supabase.from('organizations').select('*').eq('id', orgId).maybeSingle(),
     ]);
 
@@ -836,7 +836,7 @@ export const saleService = {
           balance: roundCurrencyAmount(Math.max(currentBalance - previousOutstanding + nextOutstanding, 0)),
         })
         .eq('id', data.customerId)
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
     } else {
       await supabase
         .from('customers')
@@ -844,7 +844,7 @@ export const saleService = {
           balance: roundCurrencyAmount(Math.max(currentBalance - previousOutstanding, 0)),
         })
         .eq('id', sale.customerId)
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
 
       await supabase
         .from('customers')
@@ -852,7 +852,7 @@ export const saleService = {
           balance: roundCurrencyAmount(Math.max(nextCustomerBalance + nextOutstanding, 0)),
         })
         .eq('id', data.customerId)
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
     }
 
     // Update sale
@@ -975,7 +975,7 @@ export const saleService = {
       .from('customers')
       .select('*')
       .eq('id', sale.customerId)
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
     if (custErr || !customer) throw new Error('Customer not found');
@@ -1024,7 +1024,7 @@ export const saleService = {
         balance: Math.max((customer.balance || 0) - outstandingAmount, 0),
       })
       .eq('id', sale.customerId)
-      .eq('orgId', orgId);
+      .ilike('orgId', escapeLikePattern(orgId));
 
     // Delete sale, transactions, payments
     await supabase.from('sales').delete().eq('id', saleId).eq('orgId', orgId);
@@ -1046,7 +1046,7 @@ export const saleService = {
       .from('customers')
       .select('*')
       .eq('id', customerId)
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
     if (custErr || !customer) throw new Error('Customer not found');
@@ -1149,21 +1149,21 @@ export const saleService = {
           netProfit: grossProfit,
         })
         .eq('id', customerId)
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
 
       if (fullUpdateErr) {
         await supabase
           .from('customers')
           .update({ balance: runningBalance })
           .eq('id', customerId)
-          .eq('orgId', orgId);
+          .ilike('orgId', escapeLikePattern(orgId));
       }
     } catch {
       await supabase
         .from('customers')
         .update({ balance: runningBalance })
         .eq('id', customerId)
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
     }
 
     if (paymentUpdates.length > 0) {
@@ -1326,7 +1326,7 @@ export const saleService = {
     // 2. Fetch fresh customer, payments, items, locations, sales and returns in parallel
     const [custRes, custPaymentsRes, salePaymentsRes, itemsRes, locsRes, salesRes, returnsRes] = await Promise.all([
       freshSale.customerId
-        ? supabase.from('customers').select('*').eq('id', freshSale.customerId).eq('orgId', orgId).maybeSingle()
+        ? supabase.from('customers').select('*').eq('id', freshSale.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle()
         : Promise.resolve({ data: null }),
       freshSale.customerId
         ? supabase.from('payments').select('*').eq('orgId', orgId).eq('entityType', 'customer').eq('entityId', freshSale.customerId)

@@ -16,6 +16,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { format, startOfMonth, endOfMonth, subMonths, parseISO, startOfDay, endOfDay } from 'date-fns';
 import { useNotifications } from '../notifications';
 import { formatCurrency, formatStatCurrency } from '../utils/currency';
+import { sortCustomersNewestFirst } from '../utils/customers';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import { CustomerLedgerModal } from '../components/CustomerLedgerModal';
 import { CustomerReorderTimelineTable } from '../components/repurchase/CustomerReorderTimelineTable';
@@ -164,9 +165,12 @@ export default function CustomersPage() {
       if (d.customerId && d.customerId === customerId) return true;
       if (!d.customerName || !cust) return false;
       const target = d.customerName.toLowerCase().trim();
-      const cName = cust.name.toLowerCase().trim();
+      const cName = (cust.name || '').toLowerCase().trim();
       const sName = (cust.shopName || '').toLowerCase().trim();
-      return target === cName || (sName && target === sName) || cName.includes(target) || target.includes(cName);
+      return (
+        (cName && (target === cName || cName.includes(target) || target.includes(cName))) ||
+        (sName && target === sName)
+      );
     });
 
     const custTd = assigned.find((d) => {
@@ -222,10 +226,11 @@ export default function CustomersPage() {
 
       // Match the customer's dispenser record if it exists
       const targetCustIndex = dispList.findIndex((d) => {
+        const cName = (cust?.name || '').toLowerCase();
         const matchesCust = (d.customerId && d.customerId === customerId) ||
-          (cust && d.customerName && (
-            d.customerName.toLowerCase().includes(cust.name.toLowerCase()) ||
-            cust.name.toLowerCase().includes(d.customerName.toLowerCase())
+          (cust && cName && d.customerName && (
+            d.customerName.toLowerCase().includes(cName) ||
+            cName.includes(d.customerName.toLowerCase())
           ));
         if (!matchesCust) return false;
         const n = d.itemName.toLowerCase();
@@ -350,22 +355,19 @@ export default function CustomersPage() {
 
   const filteredCustomers = useMemo(() => {
     const term = searchTerm.toLowerCase().trim();
-    return customers
-      .filter((c) => 
-        c.name.toLowerCase().includes(term) ||
-        c.shopName?.toLowerCase().includes(term) ||
-        c.phone?.includes(term) ||
-        c.gstin?.toLowerCase().includes(term)
-      )
-      .sort((a, b) => {
-        const timeA = (a as any).createdAt || (a as any).created_at ? new Date((a as any).createdAt || (a as any).created_at).getTime() : null;
-        const timeB = (b as any).createdAt || (b as any).created_at ? new Date((b as any).createdAt || (b as any).created_at).getTime() : null;
-        if (timeA !== null && timeB !== null) {
-          return timeB - timeA;
-        }
-        // Preserve fetched order (most recently added customers appear first at the top)
-        return 0;
-      });
+    const matched = term
+      ? customers.filter((c) =>
+          (c.name || '').toLowerCase().includes(term) ||
+          (c.shopName || '').toLowerCase().includes(term) ||
+          (c.phone || '').toLowerCase().includes(term) ||
+          (c.gstin || '').toLowerCase().includes(term) ||
+          (c.route || '').toLowerCase().includes(term) ||
+          (c.email || '').toLowerCase().includes(term) ||
+          (c.address || '').toLowerCase().includes(term)
+        )
+      : customers;
+
+    return sortCustomersNewestFirst(matched, { reverseInput: false });
   }, [customers, searchTerm]);
   const totalAmountToReceive = customers.reduce((sum, customer) => sum + (customer.balance || 0), 0);
 
@@ -511,14 +513,11 @@ export default function CustomersPage() {
               if (d.customerId && d.customerId === customer.id) return true;
               if (!d.customerName) return false;
               const target = d.customerName.toLowerCase().trim();
-              const cName = customer.name.toLowerCase().trim();
+              const cName = (customer.name || '').toLowerCase().trim();
               const sName = (customer.shopName || '').toLowerCase().trim();
               return (
-                target === cName ||
-                (sName && target === sName) ||
-                cName.includes(target) ||
-                target.includes(cName) ||
-                (sName && (sName.includes(target) || target.includes(sName)))
+                (cName && (target === cName || cName.includes(target) || target.includes(cName))) ||
+                (sName && (target === sName || sName.includes(target) || target.includes(sName)))
               );
             });
 
@@ -612,7 +611,7 @@ export default function CustomersPage() {
                       </div>
                       <div className="min-w-0 flex-1">
                         <h3 className="text-xl font-bold text-zinc-900 tracking-tight leading-snug break-words group-hover:text-orange-600 transition-colors">
-                          {customer.name}
+                          {customer.name || customer.shopName || 'Unnamed Customer'}
                         </h3>
                         <p className="text-sm text-zinc-400 font-medium mt-0.5 truncate">
                           {customer.shopName || 'No Shop Name'}

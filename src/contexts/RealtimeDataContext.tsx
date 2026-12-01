@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { supabase } from '../supabaseClient';
 import { useTenancy } from '../contexts';
 import { subscribeToDataChanges, notifyDataChanged } from '../services/dbUtils';
+import { escapeLikePattern, sortCustomersNewestFirst } from '../utils/customers';
 import {
   Item,
   InventoryLocation,
@@ -153,12 +154,9 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       const { data, error } = await supabase
         .from('customers')
         .select('*')
-        .eq('orgId', orgId);
+        .ilike('orgId', escapeLikePattern(orgId));
       if (!error && data) {
-        // Natural Postgres insertion order appends newest rows at the end.
-        // Reversing places the most recently added customers at the top.
-        const list = (data as Customer[]).slice().reverse();
-        setCustomers(list);
+        setCustomers(sortCustomersNewestFirst(data as Customer[], { reverseInput: true }));
       }
     } catch (e) {
       console.error('Error fetching customers:', e);
@@ -318,7 +316,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
         payload?.new?.orgid ??
         payload?.old?.orgId ??
         payload?.old?.orgid;
-      return !rowOrgId || rowOrgId === orgId;
+      return !rowOrgId || String(rowOrgId).toLowerCase() === orgId.toLowerCase();
     };
 
     const channel = supabase

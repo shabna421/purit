@@ -2,6 +2,7 @@ import { supabase } from '../supabaseClient';
 import { Customer, Sale, CustomerReturn, Purchase, Item, OrganizationSettings } from '../types';
 import { orgService } from './orgService';
 import { GstPeriodOption, compileGstFilingReport, GstFilingReport } from '../utils/gstUtils';
+import { escapeLikePattern } from '../utils/customers';
 
 export const gstFilingService = {
   async fetchPeriodReport({
@@ -41,7 +42,7 @@ export const gstFilingService = {
       supabase
         .from('customers')
         .select('*')
-        .eq('orgId', orgId),
+        .ilike('orgId', escapeLikePattern(orgId)),
       supabase
         .from('items')
         .select('*')
