@@ -126,6 +126,12 @@ export const ReportsPage: React.FC = () => {
       }
     };
     fetchData();
+
+    const handleDataChanged = () => {
+      fetchData();
+    };
+    window.addEventListener('purit_data_changed', handleDataChanged);
+    return () => window.removeEventListener('purit_data_changed', handleDataChanged);
   }, [currentOrg]);
 
   const filteredTransactions = transactions.filter((t) => {

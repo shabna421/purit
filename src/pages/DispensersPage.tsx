@@ -218,11 +218,23 @@ export default function DispensersPage() {
     }
   };
 
+  // Resolve live customer name dynamically when customerId matches an ERP customer record
+  const resolveCustomerName = (disp: DispenserRecord): string | undefined => {
+    if (disp.customerId && customers?.length) {
+      const matched = customers.find((c) => c.id === disp.customerId);
+      if (matched) {
+        return matched.shopName ? `${matched.name} (${matched.shopName})` : matched.name;
+      }
+    }
+    return disp.customerName;
+  };
+
   // Filtered dispensers
   const filteredDispensers = dispensers.filter((d) => {
+    const resolvedName = resolveCustomerName(d);
     const matchesSearch =
       d.itemName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (d.customerName && d.customerName.toLowerCase().includes(searchTerm.toLowerCase())) ||
+      (resolvedName && resolvedName.toLowerCase().includes(searchTerm.toLowerCase())) ||
       (d.notes && d.notes.toLowerCase().includes(searchTerm.toLowerCase()));
 
     const matchesCustomer =
@@ -370,16 +382,19 @@ export default function DispensersPage() {
                       <h4 className="text-base font-bold text-zinc-900 tracking-tight leading-snug">
                         {disp.itemName}
                       </h4>
-                      {disp.customerName ? (
-                        <div className="flex items-center gap-1.5 mt-1 text-xs text-zinc-500">
-                          <User className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                          <span className="truncate">{disp.customerName}</span>
-                        </div>
-                      ) : (
-                        <span className="inline-block mt-1 text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">
-                          General Stock
-                        </span>
-                      )}
+                      {(() => {
+                        const displayCustomerName = resolveCustomerName(disp);
+                        return displayCustomerName ? (
+                          <div className="flex items-center gap-1.5 mt-1 text-xs text-zinc-500">
+                            <User className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                            <span className="truncate">{displayCustomerName}</span>
+                          </div>
+                        ) : (
+                          <span className="inline-block mt-1 text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">
+                            General Stock
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
 

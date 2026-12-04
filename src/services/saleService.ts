@@ -11,7 +11,12 @@ import {
   InventoryLocation,
 } from '../types';
 import { isValidQuantityForUnit } from '../utils/quantity';
-import { escapeLikePattern, sortCustomersNewestFirst } from '../utils/customers';
+import {
+  escapeLikePattern,
+  sortCustomersNewestFirst,
+  syncDispenserCustomerNames,
+  syncLinkedCircleRestaurantRecord,
+} from '../utils/customers';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
 
 export interface RealtimeInvoiceSnapshot {
@@ -368,9 +373,18 @@ export const saleService = {
   },
 
   async updateCustomer(orgId: string, customerId: string, data: Partial<Customer>): Promise<void> {
+    const cleanData = stripUndefined(data);
+
+    const { data: existingCustomer } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', customerId)
+      .ilike('orgId', escapeLikePattern(orgId))
+      .maybeSingle();
+
     const { error } = await supabase
       .from('customers')
-      .update(stripUndefined(data))
+      .update(cleanData)
       .eq('id', customerId)
       .ilike('orgId', escapeLikePattern(orgId));
 
@@ -378,6 +392,25 @@ export const saleService = {
       console.error('Error updating customer:', error);
       throw new Error(error.message);
     }
+
+    const updatedCustomer: Customer = {
+      ...((existingCustomer as Customer | null) || {
+        id: customerId,
+        orgId,
+        name: '',
+        balance: 0,
+      }),
+      ...cleanData,
+    };
+
+    syncDispenserCustomerNames(orgId, updatedCustomer, existingCustomer as Customer | null);
+
+    try {
+      await syncLinkedCircleRestaurantRecord(existingCustomer as Customer | null, updatedCustomer);
+    } catch (syncErr) {
+      console.warn('Non-fatal Purit Circle restaurant sync error:', syncErr);
+    }
+
     notifyDataChanged('customers', orgId, 'update');
   },
 

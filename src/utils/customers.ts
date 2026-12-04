@@ -1,4 +1,5 @@
 import { Customer } from '../types';
+import { supabase } from '../supabaseClient';
 
 /**
  * Escapes LIKE/ILIKE wildcard characters so `.ilike('orgId', escapeLikePattern(orgId))`
@@ -69,4 +70,229 @@ export function sortCustomersNewestFirst(
 
     return 0;
   });
+}
+
+export function formatCustomerDisplayLabel(customer: Pick<Customer, 'name' | 'shopName'>): string {
+  const name = (customer.name || '').trim();
+  const shop = (customer.shopName || '').trim();
+  if (name && shop && name.toLowerCase() !== shop.toLowerCase()) {
+    return `${name} (${shop})`;
+  }
+  return name || shop || 'Unnamed Customer';
+}
+
+/**
+ * Updates cached customerName values inside localStorage dispenser records (`purit_dispensers_<orgId>`)
+ * whenever a customer's name or shopName is edited in Purit ERP.
+ */
+export function syncDispenserCustomerNames(
+  orgId: string,
+  updated: Customer,
+  previous?: Customer | null
+): void {
+  if (typeof window === 'undefined' || !orgId) return;
+
+  const keys = [`purit_dispensers_${orgId}`, 'purit_dispensers_default'];
+  const prevNames = new Set(
+    [
+      previous?.name,
+      previous?.shopName,
+      previous ? formatCustomerDisplayLabel(previous) : undefined,
+      previous?.name && previous?.shopName ? `${previous.name} (${previous.shopName})` : undefined,
+    ]
+      .map((v) => (v || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const nextLabel = updated.shopName ? `${updated.name} (${updated.shopName})` : updated.name;
+
+  for (const storageKey of keys) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) continue;
+
+      let changed = false;
+      const nextList = list.map((rec: any) => {
+        if (!rec || typeof rec !== 'object') return rec;
+        const idMatches = rec.customerId && rec.customerId === updated.id;
+        const nameMatches =
+          !rec.customerId &&
+          typeof rec.customerName === 'string' &&
+          prevNames.has(rec.customerName.trim().toLowerCase());
+
+        if (!idMatches && !nameMatches) return rec;
+        if (rec.customerId === updated.id && rec.customerName === nextLabel) return rec;
+
+        changed = true;
+        return {
+          ...rec,
+          customerId: updated.id,
+          customerName: nextLabel,
+        };
+      });
+
+      if (changed) {
+        localStorage.setItem(storageKey, JSON.stringify(nextList));
+        window.dispatchEvent(new CustomEvent('purit_dispensers_updated', { detail: nextList }));
+      }
+    } catch (err) {
+      console.warn('Failed to sync dispenser customer names:', err);
+    }
+  }
+}
+
+const missingCircleTables = new Set<string>();
+
+function isMissingColumnError(error: any): boolean {
+  const code = String(error?.code || '');
+  const message = String(error?.message || '').toLowerCase();
+  return code === '42703' || code === 'PGRST204' || (message.includes('column') && message.includes('does not exist'));
+}
+
+function isMissingTableError(error: any): boolean {
+  if (isMissingColumnError(error)) return false;
+  const code = String(error?.code || '');
+  const message = String(error?.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    message.includes('could not find the table') ||
+    (message.includes('relation') && message.includes('does not exist'))
+  );
+}
+
+function buildCircleRestaurantUpdatePayload(
+  row: Record<string, any>,
+  previous: Customer | null,
+  updated: Customer
+): Record<string, any> {
+  const nextName = (updated.name || '').trim();
+  const nextShopName = (updated.shopName || '').trim();
+  const prevName = (previous?.name || '').trim();
+  const prevShopName = (previous?.shopName || '').trim();
+
+  const nameChanged = Boolean(previous) && nextName !== prevName;
+  const shopNameChanged = Boolean(previous) && nextShopName !== prevShopName;
+
+  // Prefer the field the user actually edited for the primary restaurant_name display column
+  const restaurantDisplayName =
+    nameChanged && !shopNameChanged
+      ? nextName || nextShopName
+      : nextShopName || nextName;
+
+  const payload: Record<string, any> = {};
+
+  if ('restaurant_name' in row && restaurantDisplayName) {
+    payload.restaurant_name = restaurantDisplayName;
+  }
+  if ('name' in row && nextName) {
+    payload.name = nextName;
+  }
+  if ('shop_name' in row) {
+    payload.shop_name = nextShopName || nextName;
+  }
+  if ('shopName' in row) {
+    payload.shopName = nextShopName || nextName;
+  }
+  if ('phone' in row && updated.phone !== undefined) {
+    payload.phone = updated.phone;
+  }
+  if ('email' in row && updated.email !== undefined) {
+    payload.email = updated.email;
+  }
+  if ('address' in row && updated.address !== undefined) {
+    payload.address = updated.address;
+  }
+  if ('city' in row && updated.address) {
+    const parts = updated.address.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      payload.city = parts[parts.length - 1];
+    }
+  }
+
+  return payload;
+}
+
+/**
+ * Syncs edited customer details to any linked Purit Circle restaurant table (`circle_restaurants` / `restaurants`)
+ * when present in Supabase, matching by `erp_customer_id`, `customer_id`, or `phone`.
+ * Missing tables or columns are safely skipped so ERP updates never break.
+ */
+export async function syncLinkedCircleRestaurantRecord(
+  previous: Customer | null,
+  updated: Customer
+): Promise<void> {
+  const candidateTables = ['circle_restaurants', 'restaurants'];
+  const matchClauses: Array<{ column: string; value: string }> = [
+    { column: 'erp_customer_id', value: updated.id },
+    { column: 'customer_id', value: updated.id },
+  ];
+
+  const phones = Array.from(
+    new Set([updated.phone, previous?.phone].map((p) => (p || '').trim()).filter(Boolean))
+  );
+  for (const phone of phones) {
+    matchClauses.push({ column: 'phone', value: phone });
+  }
+
+  for (const table of candidateTables) {
+    if (missingCircleTables.has(table)) continue;
+
+    const matchedRowsById = new Map<string, Record<string, any>>();
+
+    for (const clause of matchClauses) {
+      try {
+        const { data, error } = await supabase
+          .from(table)
+          .select('*')
+          .eq(clause.column, clause.value);
+
+        if (error) {
+          if (isMissingTableError(error)) {
+            missingCircleTables.add(table);
+            break;
+          }
+          if (isMissingColumnError(error)) {
+            continue;
+          }
+          console.warn(`[CircleSync] Lookup on ${table}.${clause.column} failed:`, error.message);
+          continue;
+        }
+
+        if (Array.isArray(data)) {
+          for (const row of data) {
+            if (row && typeof row === 'object') {
+              const rowKey = String(row.id ?? JSON.stringify(row));
+              matchedRowsById.set(rowKey, row);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn(`[CircleSync] Unexpected error querying ${table}:`, err);
+      }
+    }
+
+    if (missingCircleTables.has(table) || matchedRowsById.size === 0) {
+      continue;
+    }
+
+    for (const row of matchedRowsById.values()) {
+      const payload = buildCircleRestaurantUpdatePayload(row, previous, updated);
+      if (Object.keys(payload).length === 0 || row.id === undefined) continue;
+
+      try {
+        const { error: updateErr } = await supabase
+          .from(table)
+          .update(payload)
+          .eq('id', row.id);
+
+        if (updateErr) {
+          console.warn(`[CircleSync] Failed updating ${table} row ${row.id}:`, updateErr.message);
+        }
+      } catch (err) {
+        console.warn(`[CircleSync] Unexpected error updating ${table} row ${row.id}:`, err);
+      }
+    }
+  }
 }

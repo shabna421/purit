@@ -283,14 +283,11 @@ export default function CustomerDetailsPage() {
       if (d.customerId && d.customerId === customer.id) return true;
       if (!d.customerName) return false;
       const target = d.customerName.toLowerCase().trim();
-      const cName = customer.name.toLowerCase().trim();
+      const cName = (customer.name || '').toLowerCase().trim();
       const sName = (customer.shopName || '').toLowerCase().trim();
       return (
-        target === cName ||
-        (sName && target === sName) ||
-        cName.includes(target) ||
-        target.includes(cName) ||
-        (sName && (sName.includes(target) || target.includes(sName)))
+        (cName && (target === cName || cName.includes(target) || target.includes(cName))) ||
+        (sName && (target === sName || sName.includes(target) || target.includes(sName)))
       );
     });
 
