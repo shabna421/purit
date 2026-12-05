@@ -65,7 +65,7 @@ export default function CustomersPage() {
   const { currentOrg } = useTenancy();
   const { user } = useAuth();
   const { success, error: notifyError } = useNotifications();
-  const { customers, loading, sales, items, payments, refreshData } = useRealtimeData();
+  const { customers, loading, sales, items, payments, refreshData, refreshCustomers } = useRealtimeData();
   const productCatalogMap = useMemo(() => new Map((items || []).map((i) => [i.id, i])), [items]);
   const [searchTerm, setSearchTerm] = useState('');
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
@@ -139,11 +139,31 @@ export default function CustomersPage() {
         } catch {}
       }
     };
+    const handleCustomerDispensersSync = (e: any) => {
+      if (e?.detail && typeof e.detail === 'object') {
+        setDispensers(e.detail);
+      } else {
+        try {
+          const saved = localStorage.getItem('purit_customer_dispensers');
+          setDispensers(saved ? JSON.parse(saved) : {});
+        } catch {}
+      }
+    };
+    const handleStorageSync = (e: StorageEvent) => {
+      if (!e.key || e.key === dispStorageKey) {
+        handleSync(null);
+      }
+      if (!e.key || e.key === 'purit_customer_dispensers') {
+        handleCustomerDispensersSync(null);
+      }
+    };
     window.addEventListener('purit_dispensers_updated', handleSync);
-    window.addEventListener('storage', handleSync);
+    window.addEventListener('purit_customer_dispensers_updated', handleCustomerDispensersSync);
+    window.addEventListener('storage', handleStorageSync);
     return () => {
       window.removeEventListener('purit_dispensers_updated', handleSync);
-      window.removeEventListener('storage', handleSync);
+      window.removeEventListener('purit_customer_dispensers_updated', handleCustomerDispensersSync);
+      window.removeEventListener('storage', handleStorageSync);
     };
   }, [dispStorageKey]);
 
@@ -385,21 +405,64 @@ export default function CustomersPage() {
     setBalanceNotes('');
   };
 
+  // Close any customer-scoped modal if that customer was deleted on another device/tab
+  useEffect(() => {
+    if (loading) return;
+    const activeIds = new Set(customers.map((c) => c.id));
+    if (customerToDelete && !activeIds.has(customerToDelete.id)) setCustomerToDelete(null);
+    if (editingCustomer && !activeIds.has(editingCustomer.id)) {
+      setEditingCustomer(null);
+      setIsModalOpen(false);
+    }
+    if (balanceCustomer && !activeIds.has(balanceCustomer.id)) closeBalanceModal();
+    if (ledgerCustomer && !activeIds.has(ledgerCustomer.id)) {
+      setIsLedgerModalOpen(false);
+      setLedgerCustomer(null);
+    }
+    if (selectedCustomerForReorder && !activeIds.has(selectedCustomerForReorder.id)) {
+      setSelectedCustomerForReorder(null);
+    }
+    if (selectedProductForHistory && !activeIds.has(selectedProductForHistory.customer.id)) {
+      setSelectedProductForHistory(null);
+    }
+  }, [
+    customers,
+    loading,
+    customerToDelete,
+    editingCustomer,
+    balanceCustomer,
+    ledgerCustomer,
+    selectedCustomerForReorder,
+    selectedProductForHistory,
+  ]);
+
   const handleDeleteCustomer = async (customer: Customer) => {
     if (!currentOrg) return;
-    if (customer.balance > 0) {
-      notifyError('Clear the pending amount before deleting this customer.');
-      return;
+    if ((customer.balance || 0) > 0) {
+      const msg = 'Clear the pending amount before deleting this customer.';
+      notifyError(msg);
+      throw new Error(msg);
     }
 
     setIsSubmitting(true);
     try {
       await saleService.deleteCustomer(currentOrg.id, customer.id);
-      await refreshData();
+      if (ledgerCustomer?.id === customer.id) {
+        setIsLedgerModalOpen(false);
+        setLedgerCustomer(null);
+      }
+      if (selectedCustomerForReorder?.id === customer.id) {
+        setSelectedCustomerForReorder(null);
+      }
+      if (selectedProductForHistory?.customer.id === customer.id) {
+        setSelectedProductForHistory(null);
+      }
+      await Promise.all([refreshCustomers(), refreshData()]);
       success('Customer deleted successfully');
     } catch (error: any) {
       console.error('Error deleting customer:', error);
       notifyError(error.message || 'Failed to delete customer');
+      throw error;
     } finally {
       setIsSubmitting(false);
     }

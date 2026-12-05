@@ -6,13 +6,12 @@ import { inventoryService } from '../services/inventoryService';
 import { saleService } from '../services/saleService';
 import { purchaseService } from '../services/purchaseService';
 import { salesTargetService } from '../services/salesTargetService';
-import { Item, InventoryTransaction, Sale, Purchase, Customer, Supplier, SalesTarget } from '../types';
+import { Item, Sale, Purchase, Customer, Supplier, SalesTarget } from '../types';
 import { 
   TrendingUp, 
   Package, 
   AlertTriangle, 
   DollarSign, 
-  ArrowUpRight, 
   ArrowDownLeft, 
   Users, 
   Truck,
@@ -33,6 +32,9 @@ import {
   Zap,
   Wallet,
   Percent,
+  Lock,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
@@ -52,7 +54,18 @@ import {
   startOfWeek,
 } from 'date-fns';
 import { formatCurrency } from '../utils/currency';
-import { getItemDisplayName } from '../utils/items';
+import { PremiumRangeCalendar } from '../components/PremiumRangeCalendar';
+import {
+  DashboardPeriodFilter,
+  filterSalesByBounds,
+  getDashboardPeriodBounds,
+  getRecordTimestampMs,
+  getSaleTotalAmount,
+  getValidUniqueSales,
+  isTimestampInBounds,
+  sumSalesProfit,
+  sumSalesTotalAmount,
+} from '../utils/salesMetrics';
 
 /* ─────────────────── Sales Target Dashboard Widget ──────────────────── */
 
@@ -136,17 +149,15 @@ function SalesTargetDashboardWidget({
 
   useEffect(() => { fetchTarget(); }, [fetchTarget]);
 
-  const monthSales = useMemo(
-    () =>
-      sales.filter(
-        (s) =>
-          s.userId === userId &&
-          isWithinInterval(new Date(s.timestamp), { start: startOfDay(monthStart), end: monthEnd })
-      ),
-    [sales, userId, monthStart, monthEnd]
-  );
+  const monthSales = useMemo(() => {
+    const valid = getValidUniqueSales(sales).filter((s) => s.userId === userId);
+    return filterSalesByBounds(valid, {
+      startMs: startOfDay(monthStart).getTime(),
+      endMs: monthEnd.getTime(),
+    });
+  }, [sales, userId, monthStart, monthEnd]);
 
-  const achieved = useMemo(() => monthSales.reduce((sum, s) => sum + s.totalAmount, 0), [monthSales]);
+  const achieved = useMemo(() => sumSalesTotalAmount(monthSales), [monthSales]);
   const targetAmount = target?.targetAmount ?? 0;
   const pct = clampPct(achieved, targetAmount);
   const remaining = Math.max(targetAmount - achieved, 0);
@@ -161,8 +172,10 @@ function SalesTargetDashboardWidget({
   const dailyData = useMemo(() => {
     const arr = Array(daysInMonth).fill(0);
     monthSales.forEach((s) => {
-      const d = new Date(s.timestamp).getDate() - 1;
-      if (d >= 0 && d < daysInMonth) arr[d] += s.totalAmount;
+      const ts = getRecordTimestampMs(s);
+      if (ts === null) return;
+      const d = new Date(ts).getDate() - 1;
+      if (d >= 0 && d < daysInMonth) arr[d] += getSaleTotalAmount(s);
     });
     return arr;
   }, [monthSales, daysInMonth]);
@@ -349,7 +362,31 @@ function SalesTargetDashboardWidget({
   );
 }
 
-type PeriodFilter = 'today' | '7d' | '30d' | 'this_month';
+type PeriodFilter = DashboardPeriodFilter;
+
+const OVERVIEW_UNLOCKED_STORAGE_KEY = 'purit_dashboard_overview_unlocked';
+const CASH_CREDIT_UNLOCKED_STORAGE_KEY = 'purit_dashboard_cash_credit_unlocked';
+
+const readSessionFlag = (key: string): boolean => {
+  try {
+    return typeof window !== 'undefined' && window.sessionStorage.getItem(key) === 'true';
+  } catch {
+    return false;
+  }
+};
+
+const writeSessionFlag = (key: string, unlocked: boolean) => {
+  try {
+    if (typeof window === 'undefined') return;
+    if (unlocked) {
+      window.sessionStorage.setItem(key, 'true');
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+};
 
 export const Dashboard: React.FC = () => {
   const { currentOrg, membership } = useTenancy();
@@ -370,6 +407,14 @@ export const Dashboard: React.FC = () => {
   const [calendarMonth, setCalendarMonth] = useState(startOfMonth(new Date()));
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [isMetricsExpanded, setIsMetricsExpanded] = useState(false);
+
+  // Overview & Cash/Credit Password Protection States
+  const [isOverviewUnlocked, setIsOverviewUnlocked] = useState<boolean>(() => readSessionFlag(OVERVIEW_UNLOCKED_STORAGE_KEY));
+  const [isCashCreditUnlocked, setIsCashCreditUnlocked] = useState<boolean>(() => readSessionFlag(CASH_CREDIT_UNLOCKED_STORAGE_KEY));
+  const [passwordModalTarget, setPasswordModalTarget] = useState<'overview' | 'cash_credit' | null>(null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [passwordError, setPasswordError] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
 
   // Cash & Credit Drawer States
   const [isCashCreditOpen, setIsCashCreditOpen] = useState(false);
@@ -407,16 +452,31 @@ export const Dashboard: React.FC = () => {
     }
   }, [drawerFilter, drawerCustomRange]);
 
+  const validSales = useMemo(() => getValidUniqueSales(sales), [sales]);
+
+  const itemsById = useMemo(
+    () => new Map<string, Item>(items.map((entry) => [entry.id, entry])),
+    [items]
+  );
+
   const drawerSales = useMemo(() => {
-    return sales.filter((s) => isWithinInterval(new Date(s.timestamp), drawerInterval));
-  }, [sales, drawerInterval]);
+    const bounds = {
+      startMs: drawerInterval.start.getTime(),
+      endMs: drawerInterval.end.getTime(),
+    };
+    return filterSalesByBounds(validSales, bounds);
+  }, [validSales, drawerInterval]);
 
   const drawerPurchases = useMemo(() => {
-    return purchases.filter((p) => isWithinInterval(new Date(p.timestamp), drawerInterval));
+    const bounds = {
+      startMs: drawerInterval.start.getTime(),
+      endMs: drawerInterval.end.getTime(),
+    };
+    return purchases.filter((p) => isTimestampInBounds(getRecordTimestampMs(p), bounds));
   }, [purchases, drawerInterval]);
 
-  const drawerSalesCash = useMemo(() => drawerSales.reduce((sum, s) => sum + (s.paidAmount || 0), 0), [drawerSales]);
-  const drawerSalesCredit = useMemo(() => drawerSales.reduce((sum, s) => sum + Math.max((s.totalAmount || 0) - (s.paidAmount || 0), 0), 0), [drawerSales]);
+  const drawerSalesCash = useMemo(() => drawerSales.reduce((sum, s) => sum + (Number(s.paidAmount) || 0), 0), [drawerSales]);
+  const drawerSalesCredit = useMemo(() => drawerSales.reduce((sum, s) => sum + Math.max(getSaleTotalAmount(s) - (Number(s.paidAmount) || 0), 0), 0), [drawerSales]);
 
   const drawerPurchasesCash = useMemo(() => drawerPurchases.reduce((sum, p) => sum + (p.paidAmount || 0), 0), [drawerPurchases]);
   const drawerPurchasesCredit = useMemo(() => drawerPurchases.reduce((sum, p) => sum + Math.max((p.totalAmount || 0) - (p.paidAmount || 0), 0), 0), [drawerPurchases]);
@@ -424,25 +484,20 @@ export const Dashboard: React.FC = () => {
   const drawerTotalCash = drawerSalesCash + drawerPurchasesCash;
   const drawerTotalCredit = drawerSalesCredit + drawerPurchasesCredit;
 
-  const allTimeSalesValue = useMemo(() => {
-    const totalFromSales = sales
-      ? sales.filter((s) => s.status !== 'cancelled').reduce((sum, s) => sum + (s.totalAmount || 0), 0)
-      : 0;
-    const totalFromTransactions = transactions
-      ? transactions
-          .filter((t) => t.type === 'SALE_OUT')
-          .reduce((sum, t) => sum + (t.unitSellPrice || 0) * t.quantity, 0)
-      : 0;
+  const allTimeSalesValue = useMemo(() => sumSalesTotalAmount(validSales), [validSales]);
 
-    return totalFromSales > 0 ? totalFromSales : totalFromTransactions;
-  }, [sales, transactions]);
+  const allTimeSalesCount = validSales.length;
 
-  const allTimeSalesCount = useMemo(() => {
-    const countSales = sales ? sales.filter((s) => s.status !== 'cancelled').length : 0;
-    if (countSales > 0) return countSales;
-    return transactions ? transactions.filter((t) => t.type === 'SALE_OUT').length : 0;
-  }, [sales, transactions]);
-  
+  const resetPasswordFields = useCallback(() => {
+    setPasswordInput('');
+    setPasswordError('');
+    setShowPassword(false);
+  }, []);
+
+  useEffect(() => {
+    resetPasswordFields();
+  }, [passwordModalTarget, resetPasswordFields]);
+
   if (loading) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
@@ -453,44 +508,7 @@ export const Dashboard: React.FC = () => {
 
   // Calculations
   const now = new Date();
-  const periodInterval = (() => {
-    if (customRange.start && customRange.end) {
-      return {
-        start: startOfDay(customRange.start),
-        end: endOfDay(customRange.end),
-      };
-    }
-    if (customRange.start && !customRange.end) {
-      return {
-        start: startOfDay(customRange.start),
-        end: endOfDay(customRange.start),
-      };
-    }
-
-    switch (periodFilter) {
-      case 'today':
-        return {
-          start: startOfDay(now),
-          end: endOfDay(now),
-        };
-      case 'this_month':
-        return {
-          start: startOfMonth(now),
-          end: endOfMonth(now),
-        };
-      case '30d':
-        return {
-          start: new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000),
-          end: endOfDay(now),
-        };
-      case '7d':
-      default:
-        return {
-          start: new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000),
-          end: endOfDay(now),
-        };
-    }
-  })();
+  const periodBounds = getDashboardPeriodBounds(periodFilter, customRange, now);
 
   const periodLabel = (() => {
     if (customRange.start && customRange.end) {
@@ -517,25 +535,18 @@ export const Dashboard: React.FC = () => {
   })();
 
   const periodTransactions = transactions.filter((transaction) =>
-    isWithinInterval(transaction.timestamp, periodInterval)
+    isTimestampInBounds(getRecordTimestampMs(transaction), periodBounds)
   );
 
-  const filteredSalesValue = periodTransactions
-    .filter(t => t.type === 'SALE_OUT')
-    .reduce((sum, t) => sum + (t.unitSellPrice || 0) * t.quantity, 0);
+  const periodSales = filterSalesByBounds(validSales, periodBounds);
+
+  const filteredSalesValue = sumSalesTotalAmount(periodSales);
 
   const filteredPurchasesValue = periodTransactions
     .filter(t => t.type === 'PURCHASE_IN')
     .reduce((sum, t) => sum + (t.unitCost || 0) * t.quantity, 0);
 
-  const filteredProfitValue = periodTransactions
-    .filter((transaction) => transaction.type === 'SALE_OUT')
-    .reduce((sum, transaction) => {
-      const item = items.find((entry) => entry.id === transaction.itemId);
-      const estimatedCost = (item?.basePrice || 0) * transaction.quantity;
-      const saleValue = (transaction.unitSellPrice || 0) * transaction.quantity;
-      return sum + (saleValue - estimatedCost);
-    }, 0);
+  const filteredProfitValue = sumSalesProfit(periodSales, itemsById);
 
   const filteredProfitPercentage = filteredSalesValue > 0
     ? (filteredProfitValue / filteredSalesValue) * 100
@@ -560,35 +571,85 @@ export const Dashboard: React.FC = () => {
   const totalPayables = suppliers.reduce((sum, s) => sum + s.balance, 0);
   const stockValue = activeItems.reduce((sum, i) => sum + i.currentStock * i.basePrice, 0);
 
-  const getTxLabel = (tx: InventoryTransaction) => {
-    switch (tx.type) {
-      case 'ADJUSTMENT_OUT':
-        return 'Item Removed';
-      case 'ADJUSTMENT_IN':
-        return 'Item Added';
-      default:
-        return tx.type.replace(/_/g, ' ');
+  const openPasswordModal = (target: 'overview' | 'cash_credit') => {
+    resetPasswordFields();
+    setPasswordModalTarget(target);
+  };
+
+  const closePasswordModal = () => {
+    setPasswordModalTarget(null);
+    resetPasswordFields();
+  };
+
+  const handleOverviewButtonClick = () => {
+    if (isOverviewUnlocked) {
+      setIsOverviewUnlocked(false);
+      writeSessionFlag(OVERVIEW_UNLOCKED_STORAGE_KEY, false);
+      setIsMetricsExpanded(false);
+      setIsCalendarOpen(false);
+      return;
+    }
+    openPasswordModal('overview');
+  };
+
+  const handleCashCreditButtonClick = () => {
+    if (isCashCreditUnlocked) {
+      setIsCashCreditOpen(true);
+      return;
+    }
+    openPasswordModal('cash_credit');
+  };
+
+  const handlePasswordSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (passwordInput === 'risasi456') {
+      const target = passwordModalTarget;
+      if (target === 'overview') {
+        setIsOverviewUnlocked(true);
+        writeSessionFlag(OVERVIEW_UNLOCKED_STORAGE_KEY, true);
+      } else if (target === 'cash_credit') {
+        setIsCashCreditUnlocked(true);
+        writeSessionFlag(CASH_CREDIT_UNLOCKED_STORAGE_KEY, true);
+        setIsCashCreditOpen(true);
+      }
+      closePasswordModal();
+    } else {
+      setPasswordError('Incorrect password');
     }
   };
 
-  const getSignedQuantity = (tx: InventoryTransaction) => {
-    switch (tx.type) {
-      case 'SALE_OUT':
-      case 'DAMAGE_OUT':
-      case 'ADJUSTMENT_OUT':
-        return -tx.quantity;
-      case 'PURCHASE_IN':
-      case 'CUSTOMER_RETURN':
-      case 'ADJUSTMENT_IN':
-        return tx.quantity;
-      default:
-        return tx.quantity;
-    }
-  };
+  const renderQuickActionsCard = ({
+    showNewSale,
+    showReceiveStock,
+    showAddItem,
+  }: {
+    showNewSale: boolean;
+    showReceiveStock: boolean;
+    showAddItem: boolean;
+  }) => (
+    <div className="bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
+      <div className="p-6 border-b border-zinc-100">
+        <h3 className="font-bold text-zinc-900">Quick Actions</h3>
+      </div>
+      <div className="p-4 grid grid-cols-1 md:grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3">
+        {showNewSale && (
+          <QuickActionLink to="/sales/new" icon={ShoppingCart} label="New Sale" desc="Create customer invoice" color="orange" />
+        )}
+        {showReceiveStock && (
+          <QuickActionLink to="/purchases/new" icon={Package} label="Receive Stock" desc="Add inventory from supplier" color="blue" />
+        )}
+        {showAddItem && (
+          <QuickActionLink to="/items" icon={Plus} label="Add Item" desc="Register new product" color="zinc" />
+        )}
+      </div>
+    </div>
+  );
 
   const renderOwnerDashboard = () => (
     <div className="space-y-8">
-      <div className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5">
+      {isOverviewUnlocked && (
+        <>
+          <div className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5">
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h3 className="text-sm font-bold text-zinc-900">Overview</h3>
@@ -686,83 +747,10 @@ export const Dashboard: React.FC = () => {
           currency={currentOrg.settings.currency}
         />
       )}
+        </>
+      )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* Recent Transactions */}
-        <div className="lg:col-span-2 bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
-          <div className="p-6 border-b border-zinc-100 flex items-center justify-between">
-            <h3 className="font-bold text-zinc-900">Recent Activity</h3>
-            <Link to="/transactions" className="text-xs font-medium text-orange-600 hover:underline">View All</Link>
-          </div>
-          <div className="divide-y divide-zinc-50">
-            {periodTransactions.slice(0, 5).map((t) => {
-              const item = items.find(i => i.id === t.itemId);
-              const signedQuantity = getSignedQuantity(t);
-              const isOutbound = signedQuantity < 0;
-              return (
-                <div key={t.id} className="p-4 flex items-center justify-between hover:bg-zinc-50 transition-colors">
-                  <div className="flex items-center gap-3">
-                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${
-                      isOutbound ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'
-                    }`}>
-                      {isOutbound ? <ArrowUpRight className="w-5 h-5" /> : <ArrowDownLeft className="w-5 h-5" />}
-                    </div>
-                    <div>
-                      <p className="text-sm font-bold text-zinc-900">{getItemDisplayName(item)}</p>
-                      <p className="text-xs text-zinc-500 font-mono uppercase">{getTxLabel(t)}</p>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <p className={`text-sm font-bold ${isOutbound ? 'text-red-600' : 'text-blue-600'}`}>
-                      {signedQuantity > 0 ? '+' : ''}{signedQuantity} {item?.unit}
-                    </p>
-                    <p className="text-[10px] text-zinc-400 font-mono uppercase">{format(t.timestamp, 'dd MMM, HH:mm')}</p>
-                  </div>
-                </div>
-              );
-            })}
-            {periodTransactions.length === 0 && (
-              <div className="p-12 text-center text-zinc-400 italic">No recent activity.</div>
-            )}
-          </div>
-        </div>
-
-        {/* Alerts & Quick Actions */}
-        <div className="space-y-8">
-          {/* Alerts */}
-          {lowStockItems.length > 0 && (
-            <div className="bg-red-50 border border-red-100 p-4 rounded-2xl">
-              <div className="flex items-center gap-2 text-red-700 font-bold mb-3">
-                <AlertTriangle className="w-5 h-5" />
-                <span>Low Stock Alerts</span>
-              </div>
-              <div className="space-y-2">
-                {lowStockItems.slice(0, 3).map(item => (
-                  <div key={item.id} className="flex justify-between text-xs text-red-600 font-medium">
-                    <span>{item.name}</span>
-                    <span>{item.currentStock} left</span>
-                  </div>
-                ))}
-                {lowStockItems.length > 3 && (
-                  <Link to="/items" className="block text-[10px] text-red-400 hover:underline">+{lowStockItems.length - 3} more items</Link>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Quick Actions */}
-          <div className="bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
-            <div className="p-6 border-b border-zinc-100">
-              <h3 className="font-bold text-zinc-900">Quick Actions</h3>
-            </div>
-            <div className="p-4 space-y-2">
-              <QuickActionLink to="/sales/new" icon={ShoppingCart} label="New Sale" desc="Create customer invoice" color="orange" />
-              <QuickActionLink to="/purchases/new" icon={Package} label="Receive Stock" desc="Add inventory from supplier" color="blue" />
-              <QuickActionLink to="/items" icon={Plus} label="Add Item" desc="Register new product" color="zinc" />
-            </div>
-          </div>
-        </div>
-      </div>
+      {renderQuickActionsCard({ showNewSale: true, showReceiveStock: true, showAddItem: true })}
     </div>
   );
 
@@ -799,17 +787,6 @@ export const Dashboard: React.FC = () => {
       );
     }
 
-    const allowedTxTypes = new Set<string>();
-    if (hasModulePermission('sales')) allowedTxTypes.add('SALE_OUT');
-    if (hasModulePermission('purchases')) allowedTxTypes.add('PURCHASE_IN');
-    if (hasModulePermission('damages')) allowedTxTypes.add('DAMAGE_OUT');
-    if (hasModulePermission('returns')) allowedTxTypes.add('CUSTOMER_RETURN');
-    if (hasModulePermission('inventory')) {
-      allowedTxTypes.add('ADJUSTMENT_IN');
-      allowedTxTypes.add('ADJUSTMENT_OUT');
-    }
-    const filteredPeriodTransactions = periodTransactions.filter(t => allowedTxTypes.has(t.type));
-
     const showOverviewRow = hasModulePermission('sales') || hasModulePermission('purchases') || hasModulePermission('finance');
     const showNewSaleAction = hasModulePermission('sales');
     const showReceiveStockAction = hasModulePermission('purchases');
@@ -827,7 +804,7 @@ export const Dashboard: React.FC = () => {
         )}
 
         {/* Sales Target Widget for employees with sales module */}
-        {hasModulePermission('sales') && currentOrg && user && (
+        {isOverviewUnlocked && hasModulePermission('sales') && currentOrg && user && (
           <SalesTargetDashboardWidget
             orgId={currentOrg.id}
             userId={user.uid}
@@ -837,7 +814,7 @@ export const Dashboard: React.FC = () => {
           />
         )}
 
-        {showOverviewRow && (
+        {isOverviewUnlocked && showOverviewRow && (
           <div className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5">
             <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
@@ -937,88 +914,12 @@ export const Dashboard: React.FC = () => {
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-          {allowedTxTypes.size > 0 && (
-            <div className="lg:col-span-2 bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
-              <div className="p-6 border-b border-zinc-100 flex items-center justify-between">
-                <h3 className="font-bold text-zinc-900">Recent Activity</h3>
-                <Link to="/transactions" className="text-xs font-medium text-orange-600 hover:underline">View All</Link>
-              </div>
-              <div className="divide-y divide-zinc-50">
-                {filteredPeriodTransactions.slice(0, 5).map((t) => {
-                  const item = items.find(i => i.id === t.itemId);
-                  const signedQuantity = getSignedQuantity(t);
-                  const isOutbound = signedQuantity < 0;
-                  return (
-                    <div key={t.id} className="p-4 flex items-center justify-between hover:bg-zinc-50 transition-colors">
-                      <div className="flex items-center gap-3">
-                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${
-                          isOutbound ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'
-                        }`}>
-                          {isOutbound ? <ArrowUpRight className="w-5 h-5" /> : <ArrowDownLeft className="w-5 h-5" />}
-                        </div>
-                        <div>
-                          <p className="text-sm font-bold text-zinc-900">{getItemDisplayName(item)}</p>
-                          <p className="text-xs text-zinc-500 font-mono uppercase">{getTxLabel(t)}</p>
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <p className={`text-sm font-bold ${isOutbound ? 'text-red-600' : 'text-blue-600'}`}>
-                          {signedQuantity > 0 ? '+' : ''}{signedQuantity} {item?.unit}
-                        </p>
-                        <p className="text-[10px] text-zinc-400 font-mono uppercase">{format(t.timestamp, 'dd MMM, HH:mm')}</p>
-                      </div>
-                    </div>
-                  );
-                })}
-                {filteredPeriodTransactions.length === 0 && (
-                  <div className="p-12 text-center text-zinc-400 italic">No recent activity.</div>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div className="space-y-8">
-            {hasModulePermission('inventory') && lowStockItems.length > 0 && (
-              <div className="bg-red-50 border border-red-100 p-4 rounded-2xl">
-                <div className="flex items-center gap-2 text-red-700 font-bold mb-3">
-                  <AlertTriangle className="w-5 h-5" />
-                  <span>Low Stock Alerts</span>
-                </div>
-                <div className="space-y-2">
-                  {lowStockItems.slice(0, 3).map(item => (
-                    <div key={item.id} className="flex justify-between text-xs text-red-600 font-medium">
-                      <span>{item.name}</span>
-                      <span>{item.currentStock} left</span>
-                    </div>
-                  ))}
-                  {lowStockItems.length > 3 && (
-                    <Link to="/items" className="block text-[10px] text-red-400 hover:underline">+{lowStockItems.length - 3} more items</Link>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {showQuickActions && (
-              <div className="bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
-                <div className="p-6 border-b border-zinc-100">
-                  <h3 className="font-bold text-zinc-900">Quick Actions</h3>
-                </div>
-                <div className="p-4 space-y-2">
-                  {showNewSaleAction && (
-                    <QuickActionLink to="/sales/new" icon={ShoppingCart} label="New Sale" desc="Create customer invoice" color="orange" />
-                  )}
-                  {showReceiveStockAction && (
-                    <QuickActionLink to="/purchases/new" icon={Package} label="Receive Stock" desc="Add inventory from supplier" color="blue" />
-                  )}
-                  {showAddItemAction && (
-                    <QuickActionLink to="/items" icon={Plus} label="Add Item" desc="Register new product" color="zinc" />
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+        {showQuickActions &&
+          renderQuickActionsCard({
+            showNewSale: showNewSaleAction,
+            showReceiveStock: showReceiveStockAction,
+            showAddItem: showAddItemAction,
+          })}
       </div>
     );
   };
@@ -1035,7 +936,24 @@ export const Dashboard: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setIsCashCreditOpen(true)}
+            onClick={handleOverviewButtonClick}
+            className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 px-4 py-2.5 text-sm font-semibold text-zinc-700 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98]"
+          >
+            {isOverviewUnlocked ? (
+              <>
+                <EyeOff className="w-4 h-4 text-zinc-500" />
+                <span>Lock Overview</span>
+              </>
+            ) : (
+              <>
+                <Lock className="w-4 h-4 text-zinc-500" />
+                <span>Overview</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleCashCreditButtonClick}
             className="inline-flex items-center gap-2 rounded-xl bg-orange-500 hover:bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-orange-100 transition-all hover:scale-[1.02] active:scale-[0.98]"
           >
             <Wallet className="w-4 h-4" />
@@ -1045,6 +963,110 @@ export const Dashboard: React.FC = () => {
       </header>
 
       {membership?.role === 'owner' || membership?.role === 'admin' ? renderOwnerDashboard() : renderWarehouseDashboard()}
+
+      {/* Password Protection Modal */}
+      <AnimatePresence>
+        {passwordModalTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={closePasswordModal}
+              className="absolute inset-0 bg-zinc-950/60 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 14 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 14 }}
+              transition={{ type: 'spring', damping: 25, stiffness: 300 }}
+              onClick={(e) => e.stopPropagation()}
+              className="relative z-10 w-full max-w-sm overflow-hidden rounded-[2rem] border border-zinc-200 bg-white shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-zinc-100 bg-zinc-50/70 px-6 py-5">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-white border border-zinc-200 text-zinc-700 shadow-sm">
+                    <Lock className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-zinc-900">
+                      {passwordModalTarget === 'cash_credit' ? 'Unlock Cash & Credit' : 'Unlock Overview'}
+                    </h3>
+                    <p className="text-xs text-zinc-500">
+                      {passwordModalTarget === 'cash_credit'
+                        ? 'Enter password to view cash & credit summary'
+                        : 'Enter password to view sensitive figures'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closePasswordModal}
+                  className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 transition-colors"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handlePasswordSubmit} autoComplete="off" className="p-6 space-y-4">
+                <div className="space-y-2">
+                  <label htmlFor="dashboard-unlock-password-input" className="block text-[10px] font-bold uppercase tracking-widest text-zinc-400">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      key={passwordModalTarget}
+                      id="dashboard-unlock-password-input"
+                      name={`dashboard-unlock-${passwordModalTarget}`}
+                      type={showPassword ? 'text' : 'password'}
+                      autoFocus
+                      autoComplete="new-password"
+                      value={passwordInput}
+                      onChange={(e) => {
+                        setPasswordInput(e.target.value);
+                        if (passwordError) setPasswordError('');
+                      }}
+                      placeholder="Enter password"
+                      className={`w-full rounded-xl border bg-white px-3.5 py-2.5 pr-10 text-sm font-semibold text-zinc-800 outline-none transition-all placeholder:text-zinc-300 ${
+                        passwordError
+                          ? 'border-red-400 focus:border-red-500 focus:ring-4 focus:ring-red-100'
+                          : 'border-zinc-200 focus:border-orange-400 focus:ring-4 focus:ring-orange-100'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-zinc-400 hover:text-zinc-600 transition-colors"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                  {passwordError && (
+                    <p className="text-xs font-semibold text-red-600">{passwordError}</p>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={closePasswordModal}
+                    className="rounded-xl border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-orange-600 transition-colors"
+                  >
+                    Unlock
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Date Range Modal */}
       <AnimatePresence>
@@ -1579,158 +1601,6 @@ const StatCard = ({ label, value, trend, icon: Icon, color, className = '' }: an
       </div>
       <p className="mb-1 text-[9px] font-mono uppercase tracking-[0.18em] text-zinc-400 sm:text-[10px]">{label}</p>
       <span className="text-base font-bold text-zinc-900 sm:text-xl">{value}</span>
-    </div>
-  );
-};
-
-const PremiumRangeCalendar = ({
-  month,
-  range,
-  onMonthChange,
-  onSelectDate,
-  onClear,
-  onApply,
-  className,
-  compact = false,
-}: {
-  month: Date;
-  range: { start: Date | null; end: Date | null };
-  onMonthChange: (date: Date) => void;
-  onSelectDate: (date: Date) => void;
-  onClear: () => void;
-  onApply: () => void;
-  className?: string;
-  compact?: boolean;
-}) => {
-  const monthStart = startOfMonth(month);
-  const monthEnd = endOfMonth(month);
-  const calendarStart = startOfWeek(monthStart, { weekStartsOn: 1 });
-  const calendarEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
-  const days = eachDayOfInterval({ start: calendarStart, end: calendarEnd });
-
-  const isInRange = (date: Date) =>
-    range.start && range.end ? isWithinInterval(date, { start: startOfDay(range.start), end: endOfDay(range.end) }) : false;
-
-  return (
-    <div className={className || "absolute right-0 top-[calc(100%+0.5rem)] z-30 w-[22rem] overflow-hidden rounded-[1.75rem] border border-zinc-200/80 bg-white/95 shadow-2xl shadow-zinc-200 backdrop-blur"}>
-      {compact && (
-        <div className="bg-zinc-50 border-b border-zinc-150 px-4 py-2 flex items-center justify-between">
-          <span className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">Date Range</span>
-          <span className="text-xs font-bold text-zinc-800">
-            {range.start ? format(range.start, 'dd MMM yyyy') : 'Start'}{' '}
-            <span className="text-zinc-400 font-normal">to</span>{' '}
-            {range.end ? format(range.end, 'dd MMM yyyy') : 'End'}
-          </span>
-        </div>
-      )}
-
-      <div className={`bg-gradient-to-br from-orange-50 via-white to-emerald-50 ${compact ? 'p-3' : 'p-4'}`}>
-        {!compact ? (
-          <div className="mb-4 flex items-center justify-between">
-            <div>
-              <p className="text-[10px] font-mono uppercase tracking-[0.2em] text-zinc-400">Date Range</p>
-              <p className="mt-1 text-sm font-bold text-zinc-900">
-                {range.start ? format(range.start, 'dd MMM yyyy') : 'Start date'}{' '}
-                <span className="text-zinc-400">to</span>{' '}
-                {range.end ? format(range.end, 'dd MMM yyyy') : 'End date'}
-              </p>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => onMonthChange(addMonths(month, -1))}
-                className="rounded-full border border-zinc-200 bg-white p-2 text-zinc-500 hover:text-zinc-900"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onMonthChange(addMonths(month, 1))}
-                className="rounded-full border border-zinc-200 bg-white p-2 text-zinc-500 hover:text-zinc-900"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-xs font-bold text-zinc-800">{format(month, 'MMMM yyyy')}</p>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => onMonthChange(addMonths(month, -1))}
-                className="rounded-full border border-zinc-200 bg-white p-1 text-zinc-500 hover:text-zinc-950 transition-colors"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onMonthChange(addMonths(month, 1))}
-                className="rounded-full border border-zinc-200 bg-white p-1 text-zinc-500 hover:text-zinc-950 transition-colors"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {!compact && (
-          <div className="mb-3 flex items-center justify-between">
-            <p className="text-sm font-semibold text-zinc-800">{format(month, 'MMMM yyyy')}</p>
-            <p className="text-xs text-zinc-500">Pick a start and end date</p>
-          </div>
-        )}
-
-        <div className={`grid grid-cols-7 gap-1 text-center font-mono uppercase tracking-wider text-zinc-400 ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
-          {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((day) => (
-            <span key={day} className="py-0.5">{day}</span>
-          ))}
-        </div>
-
-        <div className="mt-1 grid grid-cols-7 gap-1">
-          {days.map((day) => {
-            const selected = (range.start && isSameDay(day, range.start)) || (range.end && isSameDay(day, range.end));
-            const inRange = isInRange(day);
-            return (
-              <button
-                key={day.toISOString()}
-                type="button"
-                onClick={() => onSelectDate(day)}
-                className={`relative rounded-xl font-medium transition-all ${
-                  compact ? 'h-8 text-xs' : 'h-11 text-sm'
-                } ${
-                  selected
-                    ? 'bg-orange-500 text-white shadow-lg shadow-orange-200'
-                    : inRange
-                      ? 'bg-orange-100 text-orange-700'
-                      : isSameMonth(day, month)
-                        ? 'text-zinc-700 hover:bg-white hover:shadow-sm'
-                        : 'text-zinc-300'
-                }`}
-              >
-                {format(day, 'd')}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className={`flex items-center justify-between border-t border-zinc-100 ${compact ? 'px-3.5 py-2' : 'px-4 py-3'}`}>
-        <button
-          type="button"
-          onClick={onClear}
-          className={`${compact ? 'text-[11px]' : 'text-xs'} font-semibold text-zinc-500 hover:text-zinc-900`}
-        >
-          Clear
-        </button>
-        <button
-          type="button"
-          onClick={onApply}
-          className={`bg-orange-500 font-semibold text-white hover:bg-orange-600 transition-colors ${compact ? 'rounded-lg px-2.5 py-1.5 text-[11px]' : 'rounded-xl px-3 py-2 text-xs'}`}
-        >
-          Apply Range
-        </button>
-      </div>
     </div>
   );
 };

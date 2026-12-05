@@ -1658,3 +1658,379 @@ export function buildInventoryPdfBlob(orgName: string, items: Item[], categories
 
   return buildLandscapePdfDocument(pageStreams);
 }
+
+export interface SalesReportPdfRow {
+  dateLabel: string;
+  timeLabel: string;
+  billNo: string;
+  customerName: string;
+  customerShopName?: string;
+  itemsList: string[];
+  total: number;
+  paid: number;
+  due: number;
+  profit: number;
+}
+
+export interface SalesReportPdfSummary {
+  count: number;
+  grandTotal: number;
+  paidAmount: number;
+  balanceDue: number;
+  profit: number;
+}
+
+export interface SalesReportPdfData {
+  organizationName: string;
+  organizationSubtitle?: string;
+  sellerPhone?: string;
+  sellerEmail?: string;
+  sellerGstin?: string;
+  currencyCode?: string;
+  periodLabel: string;
+  generatedAt?: Date;
+  rows: SalesReportPdfRow[];
+  summary: SalesReportPdfSummary;
+}
+
+export function buildSalesReportPdfBlob(data: SalesReportPdfData) {
+  const pageWidth = 842;
+  const pageHeight = 595;
+  const margin = 28;
+  const tableWidth = pageWidth - margin * 2; // 786
+
+  const emeraldColor = '0.086 0.639 0.365';
+  const emeraldLightBg = '0.941 0.992 0.957';
+  const emeraldLightBorder = '0.733 0.969 0.816';
+  const redColor = '0.82 0.16 0.16';
+  const greenColor = '0.06 0.52 0.24';
+  const grayLightBg = '0.976 0.980 0.984';
+  const zebraBg = '0.988 0.990 0.994';
+  const borderGray = '0.875 0.886 0.910';
+  const borderSubtle = '0.902 0.910 0.925';
+  const textDark = '0.11 0.13 0.16';
+  const textMuted = '0.42 0.45 0.50';
+  const textLight = '0.56 0.60 0.65';
+
+  const currencyCode = data.currencyCode || 'INR';
+  const generatedAtStr = format(data.generatedAt || new Date(), 'dd MMM yyyy, HH:mm');
+  const orgTitle = data.organizationName?.trim() || 'Purit';
+  const subtitle = orgTitle.toLowerCase().includes('purit')
+    ? (data.organizationSubtitle || 'Sales & Inventory Management')
+    : `Purit Sales Report - ${data.organizationSubtitle || orgTitle}`;
+
+  // Column widths summing to 786pt
+  const wDate = 78;
+  const wBillNo = 78;
+  const wCustomer = 115;
+  const wItems = 223;
+  const wTotal = 73;
+  const wPaid = 73;
+  const wDue = 73;
+  const wProfit = 73;
+
+  const xDate = margin;
+  const xBillNo = xDate + wDate;
+  const xCustomer = xBillNo + wBillNo;
+  const xItems = xCustomer + wCustomer;
+  const xTotalRight = xItems + wItems + wTotal;
+  const xPaidRight = xTotalRight + wPaid;
+  const xDueRight = xPaidRight + wDue;
+  const xProfitRight = xDueRight + wProfit;
+
+  const rawPageCommands: string[][] = [];
+  let commands: string[] = [];
+  let y = 0;
+
+  const drawTableHeader = () => {
+    const headerH = 22;
+    commands.push(`${emeraldColor} rg ${margin} ${y - headerH} ${tableWidth} ${headerH} re f`);
+    commands.push('1.0 1.0 1.0 rg');
+
+    const textY = y - 14;
+    commands.push(`BT /F2 7.5 Tf ${xDate + 5} ${textY} Td (DATE) Tj ET`);
+    commands.push(`BT /F2 7.5 Tf ${xBillNo + 4} ${textY} Td (BILL NO) Tj ET`);
+    commands.push(`BT /F2 7.5 Tf ${xCustomer + 4} ${textY} Td (CUSTOMER) Tj ET`);
+    commands.push(`BT /F2 7.5 Tf ${xItems + 4} ${textY} Td (ITEMS) Tj ET`);
+
+    const drawRightHeader = (label: string, rightX: number) => {
+      const w = estimatePdfTextWidth(label, 7.5);
+      commands.push(`BT /F2 7.5 Tf ${rightX - 5 - w} ${textY} Td (${label}) Tj ET`);
+    };
+
+    drawRightHeader('TOTAL', xTotalRight);
+    drawRightHeader('PAID', xPaidRight);
+    drawRightHeader('DUE', xDueRight);
+    drawRightHeader('PROFIT', xProfitRight);
+
+    y -= headerH;
+  };
+
+  const startPage = (continuation = false) => {
+    commands = [];
+    // Top emerald accent bar
+    commands.push(`${emeraldColor} rg 0 ${pageHeight - 6} ${pageWidth} 6 re f`);
+
+    if (!continuation) {
+      // Left branding block
+      commands.push(`${textDark} rg`);
+      commands.push(`BT /F2 17 Tf ${margin} ${pageHeight - 30} Td (${escapePdfString(orgTitle)}) Tj ET`);
+      commands.push(`${textMuted} rg`);
+      commands.push(`BT /F1 8.5 Tf ${margin} ${pageHeight - 43} Td (${escapePdfString(subtitle)}) Tj ET`);
+
+      const contactParts: string[] = [];
+      if (data.sellerPhone) contactParts.push(`Ph: ${data.sellerPhone}`);
+      if (data.sellerEmail) contactParts.push(data.sellerEmail);
+      if (data.sellerGstin) contactParts.push(`GSTIN: ${data.sellerGstin}`);
+      if (contactParts.length > 0) {
+        commands.push(`BT /F1 7.5 Tf ${margin} ${pageHeight - 54} Td (${escapePdfString(contactParts.join('  |  '))}) Tj ET`);
+      }
+
+      // Right report badge
+      const badgeW = 248;
+      const badgeH = 48;
+      const badgeX = pageWidth - margin - badgeW;
+      const badgeY = pageHeight - 16 - badgeH;
+
+      commands.push(`${emeraldLightBg} rg ${badgeX} ${badgeY} ${badgeW} ${badgeH} re f`);
+      commands.push(`${emeraldLightBorder} RG 0.75 w ${badgeX} ${badgeY} ${badgeW} ${badgeH} re S`);
+
+      const titleStr = 'PURIT SALES REPORT';
+      const titleW = estimatePdfTextWidth(titleStr, 11);
+      commands.push(`${emeraldColor} rg`);
+      commands.push(`BT /F2 11 Tf ${badgeX + badgeW / 2 - titleW / 2} ${badgeY + 32} Td (${titleStr}) Tj ET`);
+
+      const periodStr = `Period: ${data.periodLabel}`;
+      const periodW = estimatePdfTextWidth(periodStr, 8);
+      commands.push(`${textDark} rg`);
+      commands.push(`BT /F2 8 Tf ${badgeX + badgeW / 2 - periodW / 2} ${badgeY + 19} Td (${escapePdfString(periodStr)}) Tj ET`);
+
+      const genStr = `Generated: ${generatedAtStr}`;
+      const genW = estimatePdfTextWidth(genStr, 7.2);
+      commands.push(`${textMuted} rg`);
+      commands.push(`BT /F1 7.2 Tf ${badgeX + badgeW / 2 - genW / 2} ${badgeY + 7} Td (${escapePdfString(genStr)}) Tj ET`);
+
+      // Summary Totals Cards (5 cards across 786pt)
+      const cardsY = badgeY - 12;
+      const cardH = 40;
+      const cardGap = 10;
+      const cardW = (tableWidth - cardGap * 4) / 5;
+
+      const summaryCards: Array<{ label: string; value: string; color: string }> = [
+        {
+          label: 'TOTAL BILLS',
+          value: `${data.summary.count} ${data.summary.count === 1 ? 'Bill' : 'Bills'}`,
+          color: textDark,
+        },
+        {
+          label: 'TOTAL SALES',
+          value: toAsciiCurrency(data.summary.grandTotal, currencyCode),
+          color: textDark,
+        },
+        {
+          label: 'TOTAL PAID',
+          value: toAsciiCurrency(data.summary.paidAmount, currencyCode),
+          color: greenColor,
+        },
+        {
+          label: 'TOTAL DUE',
+          value: toAsciiCurrency(data.summary.balanceDue, currencyCode),
+          color: data.summary.balanceDue > 0 ? redColor : textMuted,
+        },
+        {
+          label: 'TOTAL PROFIT',
+          value: toAsciiCurrency(data.summary.profit, currencyCode),
+          color: data.summary.profit > 0 ? greenColor : data.summary.profit < 0 ? redColor : textMuted,
+        },
+      ];
+
+      summaryCards.forEach((card, idx) => {
+        const cx = margin + idx * (cardW + cardGap);
+        const cy = cardsY - cardH;
+        commands.push(`${grayLightBg} rg ${cx} ${cy} ${cardW} ${cardH} re f`);
+        commands.push(`${borderGray} RG 0.5 w ${cx} ${cy} ${cardW} ${cardH} re S`);
+        commands.push(`${textMuted} rg`);
+        commands.push(`BT /F2 7 Tf ${cx + 9} ${cardsY - 13} Td (${escapePdfString(card.label)}) Tj ET`);
+        commands.push(`${card.color} rg`);
+        commands.push(`BT /F2 10 Tf ${cx + 9} ${cardsY - 29} Td (${escapePdfString(card.value)}) Tj ET`);
+      });
+
+      y = cardsY - cardH - 12;
+    } else {
+      commands.push(`${textDark} rg`);
+      commands.push(`BT /F2 12 Tf ${margin} ${pageHeight - 28} Td (${escapePdfString(orgTitle)} - PURIT SALES REPORT (Cont.)) Tj ET`);
+      commands.push(`${textMuted} rg`);
+      const rightMeta = `Period: ${data.periodLabel}`;
+      const rightMetaW = estimatePdfTextWidth(rightMeta, 8);
+      commands.push(`BT /F1 8 Tf ${pageWidth - margin - rightMetaW} ${pageHeight - 28} Td (${escapePdfString(rightMeta)}) Tj ET`);
+      y = pageHeight - 40;
+    }
+
+    drawTableHeader();
+  };
+
+  const finishPage = () => {
+    rawPageCommands.push(commands);
+  };
+
+  startPage(false);
+
+  if (data.rows.length === 0) {
+    const emptyH = 34;
+    commands.push(`${textMuted} rg`);
+    commands.push(`BT /F1 9 Tf ${margin + 10} ${y - 20} Td (No bills or transactions recorded for the selected date range.) Tj ET`);
+    commands.push(`${borderSubtle} RG 0.5 w ${margin} ${y - emptyH} m ${pageWidth - margin} ${y - emptyH} l S`);
+    y -= emptyH;
+  } else {
+    data.rows.forEach((row, idx) => {
+      const custNameLines = wrapPdfText(row.customerName || 'Walk-in Customer', wCustomer - 8, 8);
+      const custShopLines =
+        row.customerShopName &&
+        row.customerShopName.trim() &&
+        row.customerShopName.trim().toLowerCase() !== (row.customerName || '').trim().toLowerCase()
+          ? wrapPdfText(row.customerShopName.trim(), wCustomer - 8, 7.2)
+          : [];
+      const totalCustLines = custNameLines.length + custShopLines.length;
+
+      const billLines = wrapPdfText(row.billNo || '-', wBillNo - 8, 8);
+
+      const itemLines: string[] = [];
+      if (row.itemsList.length > 0) {
+        row.itemsList.forEach((itemStr) => {
+          itemLines.push(...wrapPdfText(itemStr, wItems - 10, 7.8));
+        });
+      } else {
+        itemLines.push('-');
+      }
+
+      const maxLines = Math.max(2, totalCustLines, billLines.length, itemLines.length);
+      const lineStep = 10.5;
+      const rowHeight = Math.max(28, 10 + maxLines * lineStep);
+
+      if (y - rowHeight < 48) {
+        finishPage();
+        startPage(true);
+      }
+
+      if (idx % 2 === 1) {
+        commands.push(`${zebraBg} rg ${margin} ${y - rowHeight} ${tableWidth} ${rowHeight} re f`);
+      }
+      commands.push(`${borderSubtle} RG 0.5 w ${margin} ${y - rowHeight} m ${pageWidth - margin} ${y - rowHeight} l S`);
+
+      const firstLineY = y - 13;
+
+      // 1. Date & Time
+      commands.push(`${textDark} rg`);
+      commands.push(`BT /F2 8 Tf ${xDate + 5} ${firstLineY} Td (${escapePdfString(row.dateLabel || '-')}) Tj ET`);
+      if (row.timeLabel) {
+        commands.push(`${textMuted} rg`);
+        commands.push(`BT /F1 7.2 Tf ${xDate + 5} ${firstLineY - 10.5} Td (${escapePdfString(row.timeLabel)}) Tj ET`);
+      }
+
+      // 2. Bill No
+      commands.push(`${textDark} rg`);
+      billLines.forEach((line, lIdx) => {
+        commands.push(`BT /F2 8 Tf ${xBillNo + 4} ${firstLineY - lIdx * lineStep} Td (${escapePdfString(line)}) Tj ET`);
+      });
+
+      // 3. Customer
+      let custY = firstLineY;
+      custNameLines.forEach((line) => {
+        commands.push(`${textDark} rg`);
+        commands.push(`BT /F2 8 Tf ${xCustomer + 4} ${custY} Td (${escapePdfString(line)}) Tj ET`);
+        custY -= lineStep;
+      });
+      custShopLines.forEach((line) => {
+        commands.push(`${textMuted} rg`);
+        commands.push(`BT /F1 7.2 Tf ${xCustomer + 4} ${custY} Td (${escapePdfString(line)}) Tj ET`);
+        custY -= lineStep;
+      });
+
+      // 4. Items
+      commands.push(`${textDark} rg`);
+      itemLines.forEach((line, lIdx) => {
+        commands.push(`BT /F1 7.8 Tf ${xItems + 4} ${firstLineY - lIdx * lineStep} Td (${escapePdfString(line)}) Tj ET`);
+      });
+
+      // 5-8. Numeric columns (right-aligned)
+      const drawRightCell = (value: number, rightX: number, color: string, bold = true) => {
+        const str = toAsciiCurrency(value, currencyCode);
+        const font = bold ? '/F2' : '/F1';
+        const w = estimatePdfTextWidth(str, 8);
+        commands.push(`${color} rg`);
+        commands.push(`BT ${font} 8 Tf ${rightX - 5 - w} ${firstLineY} Td (${escapePdfString(str)}) Tj ET`);
+      };
+
+      drawRightCell(row.total, xTotalRight, textDark, true);
+      drawRightCell(row.paid, xPaidRight, row.paid > 0 ? greenColor : textMuted, row.paid > 0);
+      drawRightCell(row.due, xDueRight, row.due > 0 ? redColor : textMuted, row.due > 0);
+      drawRightCell(
+        row.profit,
+        xProfitRight,
+        row.profit > 0 ? greenColor : row.profit < 0 ? redColor : textMuted,
+        row.profit !== 0
+      );
+
+      y -= rowHeight;
+    });
+
+    // Totals footer row
+    const totalsRowH = 26;
+    if (y - totalsRowH < 44) {
+      finishPage();
+      startPage(true);
+    }
+
+    commands.push(`${emeraldLightBg} rg ${margin} ${y - totalsRowH} ${tableWidth} ${totalsRowH} re f`);
+    commands.push(`${emeraldLightBorder} RG 0.75 w ${margin} ${y - totalsRowH} ${tableWidth} ${totalsRowH} re S`);
+
+    const totalsY = y - 16;
+    commands.push(`${emeraldColor} rg`);
+    const totalsLabel = `TOTALS (${data.summary.count} ${data.summary.count === 1 ? 'BILL' : 'BILLS'})`;
+    commands.push(`BT /F2 8.5 Tf ${xDate + 5} ${totalsY} Td (${escapePdfString(totalsLabel)}) Tj ET`);
+
+    const drawTotalCell = (value: number, rightX: number, color: string) => {
+      const str = toAsciiCurrency(value, currencyCode);
+      const w = estimatePdfTextWidth(str, 8.5);
+      commands.push(`${color} rg`);
+      commands.push(`BT /F2 8.5 Tf ${rightX - 5 - w} ${totalsY} Td (${escapePdfString(str)}) Tj ET`);
+    };
+
+    drawTotalCell(data.summary.grandTotal, xTotalRight, textDark);
+    drawTotalCell(data.summary.paidAmount, xPaidRight, greenColor);
+    drawTotalCell(data.summary.balanceDue, xDueRight, data.summary.balanceDue > 0 ? redColor : textMuted);
+    drawTotalCell(
+      data.summary.profit,
+      xProfitRight,
+      data.summary.profit >= 0 ? greenColor : redColor
+    );
+
+    y -= totalsRowH;
+  }
+
+  finishPage();
+
+  const totalPages = rawPageCommands.length;
+  const pageStreams = rawPageCommands.map((pageCmds, pageIdx) => {
+    const footerY = 18;
+    const footerCmds = [
+      `${borderGray} RG 0.5 w ${margin} ${footerY + 11} m ${pageWidth - margin} ${footerY + 11} l S`,
+      `${textLight} rg`,
+      `BT /F1 7.5 Tf ${margin} ${footerY} Td (${escapePdfString(`Purit Sales Report - ${orgTitle}`)}) Tj ET`,
+    ];
+    const pageStr = `Page ${pageIdx + 1} of ${totalPages}`;
+    const pageW = estimatePdfTextWidth(pageStr, 7.5);
+    footerCmds.push(`BT /F1 7.5 Tf ${pageWidth - margin - pageW} ${footerY} Td (${pageStr}) Tj ET`);
+    return [...pageCmds, ...footerCmds].join('\n');
+  });
+
+  return buildLandscapePdfDocument(pageStreams);
+}
+
+export function createSalesReportPdfBlob(data: SalesReportPdfData) {
+  return buildSalesReportPdfBlob(data);
+}
+
+export function downloadSalesReportPdf(filename: string, data: SalesReportPdfData) {
+  downloadBlob(createSalesReportPdfBlob(data), filename);
+}

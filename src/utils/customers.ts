@@ -296,3 +296,196 @@ export async function syncLinkedCircleRestaurantRecord(
     }
   }
 }
+
+/**
+ * Removes or unlinks any references to a deleted customer from `purit_customer_dispensers`
+ * and `purit_dispensers_<orgId>` in localStorage so deleted customers cannot linger or reappear.
+ */
+export function clearDeletedCustomerCaches(
+  orgId: string,
+  deletedCustomer: Pick<Customer, 'id'> & Partial<Pick<Customer, 'name' | 'shopName'>>
+): void {
+  if (typeof window === 'undefined') return;
+
+  const customerId = deletedCustomer.id;
+  if (!customerId) return;
+
+  // 1. Remove per-customer dispenser count overrides
+  try {
+    const rawCustomerDispensers = localStorage.getItem('purit_customer_dispensers');
+    if (rawCustomerDispensers) {
+      const parsed = JSON.parse(rawCustomerDispensers);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && customerId in parsed) {
+        delete parsed[customerId];
+        localStorage.setItem('purit_customer_dispensers', JSON.stringify(parsed));
+        window.dispatchEvent(new CustomEvent('purit_customer_dispensers_updated', { detail: parsed }));
+      }
+    }
+  } catch (err) {
+    console.warn('Failed clearing purit_customer_dispensers cache:', err);
+  }
+
+  // 2. Remove dispenser records tied to the deleted customer
+  const dispenserKeys = Array.from(
+    new Set([orgId ? `purit_dispensers_${orgId}` : '', 'purit_dispensers_default'].filter(Boolean))
+  );
+  const candidateNames = new Set(
+    [
+      deletedCustomer.name,
+      deletedCustomer.shopName,
+      deletedCustomer.name || deletedCustomer.shopName
+        ? formatCustomerDisplayLabel({
+            name: deletedCustomer.name || '',
+            shopName: deletedCustomer.shopName,
+          })
+        : undefined,
+      deletedCustomer.name && deletedCustomer.shopName
+        ? `${deletedCustomer.name} (${deletedCustomer.shopName})`
+        : undefined,
+    ]
+      .map((v) => (v || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  for (const storageKey of dispenserKeys) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) continue;
+
+      const filtered = list.filter((rec: any) => {
+        if (!rec || typeof rec !== 'object') return false;
+        if (rec.customerId && rec.customerId === customerId) return false;
+        if (
+          !rec.customerId &&
+          candidateNames.size > 0 &&
+          typeof rec.customerName === 'string' &&
+          candidateNames.has(rec.customerName.trim().toLowerCase())
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      if (filtered.length !== list.length) {
+        localStorage.setItem(storageKey, JSON.stringify(filtered));
+        window.dispatchEvent(new CustomEvent('purit_dispensers_updated', { detail: filtered }));
+      }
+    } catch (err) {
+      console.warn(`Failed clearing ${storageKey} cache:`, err);
+    }
+  }
+}
+
+/**
+ * Prunes any stale customerId entries from localStorage caches that no longer exist
+ * in the authoritative cloud customer list.
+ */
+export function pruneStaleCustomerCaches(orgId: string, activeCustomers: Customer[]): void {
+  if (typeof window === 'undefined') return;
+
+  const activeIds = new Set(activeCustomers.map((c) => c.id).filter(Boolean));
+
+  // 1. Prune purit_customer_dispensers
+  try {
+    const raw = localStorage.getItem('purit_customer_dispensers');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        let changed = false;
+        const next: Record<string, any> = {};
+        for (const [custId, val] of Object.entries(parsed)) {
+          if (activeIds.has(custId)) {
+            next[custId] = val;
+          } else {
+            changed = true;
+          }
+        }
+        if (changed) {
+          localStorage.setItem('purit_customer_dispensers', JSON.stringify(next));
+          window.dispatchEvent(new CustomEvent('purit_customer_dispensers_updated', { detail: next }));
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Failed pruning purit_customer_dispensers cache:', err);
+  }
+
+  // 2. Prune dispenser records with explicit customerId that no longer exist
+  const dispenserKeys = Array.from(
+    new Set([orgId ? `purit_dispensers_${orgId}` : '', 'purit_dispensers_default'].filter(Boolean))
+  );
+  for (const storageKey of dispenserKeys) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) continue;
+
+      const filtered = list.filter((rec: any) => {
+        if (!rec || typeof rec !== 'object') return false;
+        if (rec.customerId && !activeIds.has(rec.customerId)) return false;
+        return true;
+      });
+
+      if (filtered.length !== list.length) {
+        localStorage.setItem(storageKey, JSON.stringify(filtered));
+        window.dispatchEvent(new CustomEvent('purit_dispensers_updated', { detail: filtered }));
+      }
+    } catch (err) {
+      console.warn(`Failed pruning ${storageKey} cache:`, err);
+    }
+  }
+}
+
+/**
+ * Unlinks any Purit Circle restaurant rows (`circle_restaurants` / `restaurants`) that reference
+ * a deleted ERP customer so foreign keys or linked references do not block deletion.
+ * Missing tables or columns are safely skipped.
+ */
+export async function unlinkDeletedCircleRestaurantRecord(customer: Customer): Promise<void> {
+  const candidateTables = ['circle_restaurants', 'restaurants'];
+  const matchColumns = ['erp_customer_id', 'customer_id'];
+
+  for (const table of candidateTables) {
+    if (missingCircleTables.has(table)) continue;
+
+    for (const column of matchColumns) {
+      try {
+        const { data, error } = await supabase
+          .from(table)
+          .select('id')
+          .eq(column, customer.id);
+
+        if (error) {
+          if (isMissingTableError(error)) {
+            missingCircleTables.add(table);
+            break;
+          }
+          if (isMissingColumnError(error)) {
+            continue;
+          }
+          console.warn(`[CircleSync] Lookup on ${table}.${column} failed:`, error.message);
+          continue;
+        }
+
+        if (!Array.isArray(data) || data.length === 0) continue;
+
+        for (const row of data) {
+          if (!row?.id) continue;
+          const { error: unlinkErr } = await supabase
+            .from(table)
+            .update({ [column]: null })
+            .eq('id', row.id);
+
+          if (unlinkErr) {
+            console.warn(`[CircleSync] Failed unlinking ${table}.${column} row ${row.id}:`, unlinkErr.message);
+          }
+        }
+      } catch (err) {
+        console.warn(`[CircleSync] Unexpected error unlinking ${table}.${column}:`, err);
+      }
+    }
+  }
+}

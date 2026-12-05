@@ -22,6 +22,7 @@ export type DataChangeEvent = {
   table?: string;
   orgId?: string;
   action?: 'insert' | 'update' | 'delete' | 'recalculate';
+  recordId?: string;
   timestamp: number;
 };
 
@@ -43,12 +44,14 @@ if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
 export function notifyDataChanged(
   table?: string,
   orgId?: string,
-  action?: 'insert' | 'update' | 'delete' | 'recalculate'
+  action?: 'insert' | 'update' | 'delete' | 'recalculate',
+  recordId?: string
 ): void {
   const detail: DataChangeEvent = {
     table,
     orgId,
     action,
+    recordId,
     timestamp: Date.now(),
   };
 

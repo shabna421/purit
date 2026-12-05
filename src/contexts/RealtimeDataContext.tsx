@@ -2,7 +2,12 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { supabase } from '../supabaseClient';
 import { useTenancy } from '../contexts';
 import { subscribeToDataChanges, notifyDataChanged } from '../services/dbUtils';
-import { escapeLikePattern, sortCustomersNewestFirst } from '../utils/customers';
+import {
+  clearDeletedCustomerCaches,
+  escapeLikePattern,
+  pruneStaleCustomerCaches,
+  sortCustomersNewestFirst,
+} from '../utils/customers';
 import {
   Item,
   InventoryLocation,
@@ -57,6 +62,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const activeOrgIdRef = useRef<string | null>(null);
+  const customersFetchSeqRef = useRef(0);
+  const salesFetchSeqRef = useRef(0);
 
   const fetchItems = useCallback(async (orgId: string) => {
     try {
@@ -111,13 +118,21 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
   }, []);
 
   const fetchSales = useCallback(async (orgId: string) => {
+    const fetchSeq = ++salesFetchSeqRef.current;
     try {
       const { data, error } = await supabase
         .from('sales')
         .select('*')
         .eq('orgId', orgId)
         .order('timestamp', { ascending: false });
-      if (!error && data) setSales(data as Sale[]);
+      if (
+        !error &&
+        data &&
+        activeOrgIdRef.current === orgId &&
+        fetchSeq === salesFetchSeqRef.current
+      ) {
+        setSales(data as Sale[]);
+      }
     } catch (e) {
       console.error('Error fetching sales:', e);
     }
@@ -150,13 +165,21 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
   }, []);
 
   const fetchCustomers = useCallback(async (orgId: string) => {
+    const fetchSeq = ++customersFetchSeqRef.current;
     try {
       const { data, error } = await supabase
         .from('customers')
         .select('*')
         .ilike('orgId', escapeLikePattern(orgId));
-      if (!error && data) {
-        setCustomers(sortCustomersNewestFirst(data as Customer[], { reverseInput: true }));
+      if (
+        !error &&
+        data &&
+        activeOrgIdRef.current === orgId &&
+        fetchSeq === customersFetchSeqRef.current
+      ) {
+        const sorted = sortCustomersNewestFirst(data as Customer[], { reverseInput: true });
+        setCustomers(sorted);
+        pruneStaleCustomerCaches(orgId, sorted);
       }
     } catch (e) {
       console.error('Error fetching customers:', e);
@@ -245,7 +268,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
     // 1. Subscribe to active state triggers (local and cross-tab window events)
     const unsubscribeLocal = subscribeToDataChanges((event) => {
-      if (event.orgId && event.orgId !== orgId) return;
+      if (event.orgId && event.orgId.toLowerCase() !== orgId.toLowerCase()) return;
       const table = event.table;
       switch (table) {
         case 'items':
@@ -261,6 +284,11 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           fetchTransactions(orgId);
           break;
         case 'sales':
+          if (event.action === 'delete' && event.recordId) {
+            const deletedId = event.recordId;
+            salesFetchSeqRef.current += 1;
+            setSales((prev) => prev.filter((s) => s.id !== deletedId));
+          }
           fetchSales(orgId);
           fetchCustomers(orgId);
           fetchTransactions(orgId);
@@ -278,6 +306,12 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           fetchExpenses(orgId);
           break;
         case 'customers':
+          if (event.action === 'delete' && event.recordId) {
+            const deletedId = event.recordId;
+            customersFetchSeqRef.current += 1;
+            setCustomers((prev) => prev.filter((c) => c.id !== deletedId));
+            clearDeletedCustomerCaches(orgId, { id: deletedId });
+          }
           fetchCustomers(orgId);
           break;
         case 'suppliers':
@@ -298,18 +332,30 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       }
     });
 
-    // 2. Window focus trigger: re-fetch fresh state whenever user returns to the tab
+    // 2. Window focus, tab visibility, and network reconnect triggers
     const handleWindowFocus = () => {
       refreshAll(orgId);
     };
-    window.addEventListener('focus', handleWindowFocus);
-
-    // 3. Periodic polling fallback (every 25s) as a safety net
-    const pollingInterval = setInterval(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshAll(orgId);
+      }
+    };
+    const handleOnline = () => {
       refreshAll(orgId);
-    }, 25000);
+    };
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
 
-    // 4. Supabase Realtime channel subscription with table listeners
+    // 3. Periodic polling fallback (every 20s while visible) as a safety net
+    const pollingInterval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        refreshAll(orgId);
+      }
+    }, 20000);
+
+    // 4. Supabase Realtime channel subscription with table listeners & auto-reconnect
     const isMatchingOrg = (payload: any) => {
       const rowOrgId =
         payload?.new?.orgId ??
@@ -319,71 +365,144 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       return !rowOrgId || String(rowOrgId).toLowerCase() === orgId.toLowerCase();
     };
 
-    const channel = supabase
-      .channel(`realtime_pub_${orgId}_${Date.now()}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'items' }, (p) => {
-        if (isMatchingOrg(p)) fetchItems(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'locations' }, (p) => {
-        if (isMatchingOrg(p)) fetchLocations(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, (p) => {
-        if (isMatchingOrg(p)) fetchCategories(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, (p) => {
-        if (isMatchingOrg(p)) fetchTransactions(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, (p) => {
-        if (isMatchingOrg(p)) {
+    let isUnmounted = false;
+    let activeChannel: ReturnType<typeof supabase.channel> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasSubscribedOnce = false;
+
+    const subscribeRealtime = () => {
+      if (isUnmounted) return;
+      if (activeChannel) {
+        supabase.removeChannel(activeChannel);
+        activeChannel = null;
+      }
+
+      const channel = supabase
+        .channel(`realtime_pub_${orgId}_${Date.now()}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'items' }, (p) => {
+          if (isMatchingOrg(p)) fetchItems(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'locations' }, (p) => {
+          if (isMatchingOrg(p)) fetchLocations(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, (p) => {
+          if (isMatchingOrg(p)) fetchCategories(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, (p) => {
+          if (isMatchingOrg(p)) fetchTransactions(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, (p) => {
+          if (!isMatchingOrg(p)) return;
+
+          if (p.eventType === 'DELETE' && p.old?.id) {
+            const deletedId = String(p.old.id);
+            salesFetchSeqRef.current += 1;
+            setSales((prev) => prev.filter((s) => s.id !== deletedId));
+          } else if (p.eventType === 'INSERT' && p.new?.id) {
+            const inserted = p.new as Sale;
+            salesFetchSeqRef.current += 1;
+            setSales((prev) => [inserted, ...prev.filter((s) => s.id !== inserted.id)]);
+          } else if (p.eventType === 'UPDATE' && p.new?.id) {
+            const updated = p.new as Sale;
+            salesFetchSeqRef.current += 1;
+            setSales((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
+          }
+
           fetchSales(orgId);
           fetchCustomers(orgId);
           fetchTransactions(orgId);
           fetchItems(orgId);
-        }
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'purchases' }, (p) => {
-        if (isMatchingOrg(p)) {
-          fetchPurchases(orgId);
-          fetchSuppliers(orgId);
-          fetchTransactions(orgId);
-          fetchItems(orgId);
-        }
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'expense_entries' }, (p) => {
-        if (isMatchingOrg(p)) fetchExpenses(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, (p) => {
-        if (isMatchingOrg(p)) fetchCustomers(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'suppliers' }, (p) => {
-        if (isMatchingOrg(p)) fetchSuppliers(orgId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, (p) => {
-        if (isMatchingOrg(p)) {
-          fetchPayments(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'purchases' }, (p) => {
+          if (isMatchingOrg(p)) {
+            fetchPurchases(orgId);
+            fetchSuppliers(orgId);
+            fetchTransactions(orgId);
+            fetchItems(orgId);
+          }
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'expense_entries' }, (p) => {
+          if (isMatchingOrg(p)) fetchExpenses(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, (p) => {
+          if (!isMatchingOrg(p)) return;
+
+          if (p.eventType === 'DELETE' && p.old?.id) {
+            const deletedId = String(p.old.id);
+            customersFetchSeqRef.current += 1;
+            setCustomers((prev) => prev.filter((c) => c.id !== deletedId));
+            clearDeletedCustomerCaches(orgId, { id: deletedId });
+          } else if (p.eventType === 'INSERT' && p.new?.id) {
+            const inserted = p.new as Customer;
+            customersFetchSeqRef.current += 1;
+            setCustomers((prev) =>
+              sortCustomersNewestFirst([inserted, ...prev.filter((c) => c.id !== inserted.id)], {
+                reverseInput: false,
+              })
+            );
+          } else if (p.eventType === 'UPDATE' && p.new?.id) {
+            const updated = p.new as Customer;
+            customersFetchSeqRef.current += 1;
+            setCustomers((prev) =>
+              sortCustomersNewestFirst(
+                prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)),
+                { reverseInput: false }
+              )
+            );
+          }
+
           fetchCustomers(orgId);
-          fetchSuppliers(orgId);
-        }
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_summaries' }, (p) => {
-        if (isMatchingOrg(p)) {
-          fetchItems(orgId);
-          fetchTransactions(orgId);
-        }
-      })
-      .subscribe((status, err) => {
-        if (status === 'SUBSCRIBED') {
-          console.log(`[Realtime] Subscribed to org tables (${orgId})`);
-        } else if (status === 'CHANNEL_ERROR') {
-          console.warn('[Realtime] Subscription error:', err);
-        }
-      });
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'suppliers' }, (p) => {
+          if (isMatchingOrg(p)) fetchSuppliers(orgId);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, (p) => {
+          if (isMatchingOrg(p)) {
+            fetchPayments(orgId);
+            fetchCustomers(orgId);
+            fetchSuppliers(orgId);
+          }
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_summaries' }, (p) => {
+          if (isMatchingOrg(p)) {
+            fetchItems(orgId);
+            fetchTransactions(orgId);
+          }
+        })
+        .subscribe((status, err) => {
+          if (isUnmounted) return;
+          if (status === 'SUBSCRIBED') {
+            console.log(`[Realtime] Subscribed to org tables (${orgId})`);
+            if (hasSubscribedOnce) {
+              refreshAll(orgId);
+            }
+            hasSubscribedOnce = true;
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            console.warn(`[Realtime] Subscription ${status}:`, err);
+            if (!reconnectTimer) {
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                subscribeRealtime();
+                refreshAll(orgId);
+              }, 3000);
+            }
+          }
+        });
+
+      activeChannel = channel;
+    };
+
+    subscribeRealtime();
 
     return () => {
+      isUnmounted = true;
       unsubscribeLocal();
       window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
       clearInterval(pollingInterval);
-      supabase.removeChannel(channel);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (activeChannel) supabase.removeChannel(activeChannel);
     };
   }, [
     currentOrg,

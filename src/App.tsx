@@ -31,6 +31,7 @@ import {
   BarChart3,
   Droplets,
   Repeat,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AppSelect } from './components/AppSelect';
@@ -60,6 +61,7 @@ import BarcodePrintPage from './pages/BarcodePrintPage';
 import { ProductInsightsPage } from './pages/ProductInsightsPage';
 import DispensersPage from './pages/DispensersPage';
 import ReorderPage from './pages/ReorderPage';
+import DownloadDataPage from './pages/DownloadDataPage';
 
 type BeforeInstallPromptEvent = Event & {
   prompt: () => Promise<void>;
@@ -164,7 +166,8 @@ function MobileFooterNav({
             activePath.startsWith('/settings') ||
             activePath.startsWith('/trucks') ||
             activePath.startsWith('/returns') ||
-            activePath.startsWith('/damages')
+            activePath.startsWith('/damages') ||
+            activePath.startsWith('/download-data')
               ? 'bg-zinc-900 text-white'
               : 'text-zinc-600'
           }`}
@@ -253,6 +256,18 @@ function MoreSheet({
                   </Link>
                 );
               })}
+              <Link
+                to="/download-data"
+                onClick={onClose}
+                className={`rounded-2xl border px-4 py-4 text-left transition-all ${
+                  activePath.startsWith('/download-data')
+                    ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
+                    : 'border-emerald-200 bg-emerald-50/60 text-emerald-800 hover:bg-emerald-50'
+                }`}
+              >
+                <FileSpreadsheet className="mb-2 h-5 w-5 text-emerald-600" />
+                <p className="text-sm font-semibold">Download Data</p>
+              </Link>
               {canInstall && (
                 <button
                   type="button"
@@ -361,7 +376,10 @@ function AppShell({ children }: { children: React.ReactNode }) {
 
   const mobilePrimaryEntries = availableNavEntries.filter((entry) => entry.mobilePrimary).slice(0, 4);
   const moreEntries = availableNavEntries.filter((entry) => !entry.mobilePrimary);
-  const showQuickSaleFab = Boolean(currentOrg?.settings?.modules?.sales) && !location.pathname.startsWith('/sales/new');
+  const showQuickSaleFab =
+    Boolean(currentOrg?.settings?.modules?.sales) &&
+    !location.pathname.startsWith('/sales/new') &&
+    !location.pathname.startsWith('/download-data');
 
   React.useEffect(() => {
     const handleBeforeInstallPrompt = (event: Event) => {
@@ -432,6 +450,20 @@ function AppShell({ children }: { children: React.ReactNode }) {
             {availableNavEntries.map((entry) => (
               <NavItem key={entry.to} icon={entry.icon} label={entry.label} to={entry.to} active={isActive(entry.to)} />
             ))}
+            <div className="pt-2 mt-2 border-t border-zinc-100">
+              <Link
+                to="/download-data"
+                onClick={() => setIsSidebarOpen(false)}
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all ${
+                  isActive('/download-data')
+                    ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-100'
+                    : 'text-zinc-600 hover:bg-emerald-50 hover:text-emerald-700'
+                }`}
+              >
+                <FileSpreadsheet className={`w-5 h-5 ${isActive('/download-data') ? 'text-white' : 'text-emerald-600'}`} />
+                <span>Download Data</span>
+              </Link>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-zinc-100 pb-20 md:pb-0">
@@ -604,6 +636,7 @@ function MainContent() {
         <Route path="/reports" element={isAllowed('advancedReports') ? <ReportsPage /> : <Navigate to="/" replace />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/settings/gst-filing" element={<Navigate to="/settings?tab=gst-filing" replace />} />
+        <Route path="/download-data" element={<DownloadDataPage />} />
         <Route path="/print/barcode" element={<BarcodePrintPage />} />
         <Route path="*" element={<Dashboard />} />
       </Routes>

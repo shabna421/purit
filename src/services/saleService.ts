@@ -12,10 +12,12 @@ import {
 } from '../types';
 import { isValidQuantityForUnit } from '../utils/quantity';
 import {
+  clearDeletedCustomerCaches,
   escapeLikePattern,
   sortCustomersNewestFirst,
   syncDispenserCustomerNames,
   syncLinkedCircleRestaurantRecord,
+  unlinkDeletedCircleRestaurantRecord,
 } from '../utils/customers';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
 
@@ -304,7 +306,7 @@ export const saleService = {
       await supabase.from('transactions').insert(invTrans);
     }
 
-    notifyDataChanged('sales', orgId, 'insert');
+    notifyDataChanged('sales', orgId, 'insert', sale.id);
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'insert');
@@ -422,23 +424,129 @@ export const saleService = {
       .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
-    if (fetchErr || !customer) throw new Error('Customer not found');
+    if (fetchErr) {
+      console.error('Error verifying customer before delete:', fetchErr);
+      throw new Error(fetchErr.message);
+    }
+
+    if (!customer) {
+      // Check whether the customer belongs to another org or was already deleted on another device
+      const { data: anyOrgRow, error: anyOrgErr } = await supabase
+        .from('customers')
+        .select('id')
+        .eq('id', customerId)
+        .maybeSingle();
+
+      if (anyOrgErr) {
+        throw new Error(anyOrgErr.message);
+      }
+      if (anyOrgRow) {
+        throw new Error('Customer not found in this organization');
+      }
+
+      // Already deleted in cloud DB on another device: clear any stale local cache and sync UI
+      clearDeletedCustomerCaches(orgId, { id: customerId });
+      notifyDataChanged('customers', orgId, 'delete', customerId);
+      return;
+    }
 
     if ((customer.balance || 0) > 0) {
       throw new Error('Customer cannot be deleted while a pending amount exists');
     }
 
-    const { error: deleteErr } = await supabase
+    const targetOrgId = customer.orgId || orgId;
+    const orgPattern = escapeLikePattern(orgId);
+
+    // 1. Clean up customer-specific payment ledger sub-records
+    const { error: paymentsCleanErr } = await supabase
+      .from('payments')
+      .delete()
+      .eq('entityType', 'customer')
+      .eq('entityId', customerId)
+      .ilike('orgId', orgPattern);
+
+    if (paymentsCleanErr) {
+      console.warn('Error cleaning up customer payment records:', paymentsCleanErr);
+    }
+
+    // 2. Unlink any Purit Circle restaurant references if present
+    await unlinkDeletedCircleRestaurantRecord(customer as Customer);
+
+    // 3. Delete the customer row and request returning row confirmation from Postgres
+    let { data: deletedRows, error: deleteErr } = await supabase
       .from('customers')
       .delete()
       .eq('id', customerId)
-      .ilike('orgId', escapeLikePattern(orgId));
+      .eq('orgId', targetOrgId)
+      .select('id');
+
+    // 4. If a foreign key constraint blocks deletion, clean up linked sub-records and retry
+    const isForeignKeyError =
+      deleteErr &&
+      (deleteErr.code === '23503' ||
+        deleteErr.message?.toLowerCase().includes('foreign key'));
+
+    if (isForeignKeyError) {
+      const { error: returnsErr } = await supabase
+        .from('customer_returns')
+        .delete()
+        .eq('customerId', customerId)
+        .ilike('orgId', orgPattern);
+
+      if (returnsErr) {
+        console.warn('Error cleaning up customer returns:', returnsErr);
+      }
+
+      const { data: customerSales } = await supabase
+        .from('sales')
+        .select('id')
+        .eq('customerId', customerId)
+        .ilike('orgId', orgPattern);
+
+      const saleIds = (customerSales || []).map((s: { id: string }) => s.id).filter(Boolean);
+      if (saleIds.length > 0) {
+        await supabase.from('cash_ledger').delete().in('saleId', saleIds).ilike('orgId', orgPattern);
+        await supabase.from('transactions').delete().in('referenceId', saleIds).ilike('orgId', orgPattern);
+        await supabase.from('payments').delete().in('referenceId', saleIds).ilike('orgId', orgPattern);
+        await supabase.from('sales').delete().in('id', saleIds).ilike('orgId', orgPattern);
+      }
+
+      const retryRes = await supabase
+        .from('customers')
+        .delete()
+        .eq('id', customerId)
+        .eq('orgId', targetOrgId)
+        .select('id');
+
+      deletedRows = retryRes.data;
+      deleteErr = retryRes.error;
+    }
 
     if (deleteErr) {
       console.error('Error deleting customer:', deleteErr);
       throw new Error(deleteErr.message);
     }
-    notifyDataChanged('customers', orgId, 'delete');
+
+    // 5. Confirm permanent removal from cloud DB (catches silent 0-row deletes caused by RLS/rules)
+    if (!deletedRows || deletedRows.length === 0) {
+      const { data: stillExists, error: verifyErr } = await supabase
+        .from('customers')
+        .select('id')
+        .eq('id', customerId)
+        .maybeSingle();
+
+      if (verifyErr) {
+        throw new Error(verifyErr.message);
+      }
+      if (stillExists) {
+        throw new Error('Customer deletion was blocked by database permissions or constraints.');
+      }
+    }
+
+    // 6. Clear stale localStorage / dispenser caches and broadcast deletion
+    clearDeletedCustomerCaches(orgId, customer as Customer);
+    notifyDataChanged('customers', orgId, 'delete', customerId);
+    notifyDataChanged('payments', orgId, 'delete');
   },
 
   async getCustomerReturnEligibility(
@@ -985,7 +1093,7 @@ export const saleService = {
       });
     }
 
-    notifyDataChanged('sales', orgId, 'update');
+    notifyDataChanged('sales', orgId, 'update', saleId);
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'update');
@@ -1004,14 +1112,12 @@ export const saleService = {
 
     const outstandingAmount = Math.max(sale.totalAmount - sale.paidAmount, 0);
 
-    const { data: customer, error: custErr } = await supabase
+    const { data: customer } = await supabase
       .from('customers')
       .select('*')
       .eq('id', sale.customerId)
       .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
-
-    if (custErr || !customer) throw new Error('Customer not found');
 
     const quantityByItem: Record<string, number> = {};
     for (const line of ((sale.items || []) as Array<{ itemId: string; quantity: number }>)) {
@@ -1050,21 +1156,23 @@ export const saleService = {
       });
     }
 
-    // Revert customer balance
-    await supabase
-      .from('customers')
-      .update({
-        balance: Math.max((customer.balance || 0) - outstandingAmount, 0),
-      })
-      .eq('id', sale.customerId)
-      .ilike('orgId', escapeLikePattern(orgId));
+    // Revert customer balance if customer still exists
+    if (customer) {
+      await supabase
+        .from('customers')
+        .update({
+          balance: Math.max((customer.balance || 0) - outstandingAmount, 0),
+        })
+        .eq('id', sale.customerId)
+        .ilike('orgId', escapeLikePattern(orgId));
+    }
 
     // Delete sale, transactions, payments
     await supabase.from('sales').delete().eq('id', saleId).eq('orgId', orgId);
     await supabase.from('transactions').delete().eq('referenceId', saleId).eq('orgId', orgId);
     await supabase.from('payments').delete().eq('referenceId', saleId).eq('orgId', orgId);
 
-    notifyDataChanged('sales', orgId, 'delete');
+    notifyDataChanged('sales', orgId, 'delete', saleId);
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'delete');

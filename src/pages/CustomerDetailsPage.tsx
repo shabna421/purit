@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -100,7 +100,7 @@ export default function CustomerDetailsPage() {
   const navigate = useNavigate();
   const { currentOrg } = useTenancy();
   const { user } = useAuth();
-  const { refreshData } = useRealtimeData();
+  const { customers: realtimeCustomers, loading: realtimeLoading, refreshData } = useRealtimeData();
   const { success, error: notifyError } = useNotifications();
 
   // Core Data States
@@ -202,11 +202,31 @@ export default function CustomerDetailsPage() {
         } catch {}
       }
     };
+    const handleCustomerDispensersSync = (e: any) => {
+      if (e?.detail && typeof e.detail === 'object') {
+        setDispensers(e.detail);
+      } else {
+        try {
+          const saved = localStorage.getItem('purit_customer_dispensers');
+          setDispensers(saved ? JSON.parse(saved) : {});
+        } catch {}
+      }
+    };
+    const handleStorageSync = (e: StorageEvent) => {
+      if (!e.key || e.key === dispStorageKey) {
+        handleSync(null);
+      }
+      if (!e.key || e.key === 'purit_customer_dispensers') {
+        handleCustomerDispensersSync(null);
+      }
+    };
     window.addEventListener('purit_dispensers_updated', handleSync);
-    window.addEventListener('storage', handleSync);
+    window.addEventListener('purit_customer_dispensers_updated', handleCustomerDispensersSync);
+    window.addEventListener('storage', handleStorageSync);
     return () => {
       window.removeEventListener('purit_dispensers_updated', handleSync);
-      window.removeEventListener('storage', handleSync);
+      window.removeEventListener('purit_customer_dispensers_updated', handleCustomerDispensersSync);
+      window.removeEventListener('storage', handleStorageSync);
     };
   }, [dispStorageKey]);
 
@@ -251,6 +271,24 @@ export default function CustomerDetailsPage() {
     window.addEventListener('purit_data_changed', handleDataChanged);
     return () => window.removeEventListener('purit_data_changed', handleDataChanged);
   }, [loadData]);
+
+  // Immediately clear view if customer is deleted on another device via Supabase Realtime
+  const wasInRealtimeRef = useRef(false);
+  useEffect(() => {
+    wasInRealtimeRef.current = false;
+  }, [id]);
+
+  useEffect(() => {
+    if (realtimeLoading || !id) return;
+    const existsInRealtime = realtimeCustomers.some((c) => c.id === id);
+    if (existsInRealtime) {
+      wasInRealtimeRef.current = true;
+      return;
+    }
+    if (customer && (wasInRealtimeRef.current || realtimeCustomers.length > 0)) {
+      setCustomer(null);
+    }
+  }, [realtimeCustomers, realtimeLoading, id, customer]);
 
   // -------------------------------------------------------------
   // Summary Calculations (Live & Real-Time)

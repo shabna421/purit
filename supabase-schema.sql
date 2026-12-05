@@ -321,8 +321,8 @@ BEGIN
   FOR tbl IN
     SELECT unnest(ARRAY[
       'items', 'locations', 'categories', 'transactions', 'purchases',
-      'sales', 'expense_entries', 'customers', 'suppliers', 'stock_summaries',
-      'memberships', 'organizations'
+      'sales', 'expense_entries', 'customers', 'suppliers', 'payments',
+      'customer_returns', 'stock_summaries', 'memberships', 'organizations'
     ])
   LOOP
     BEGIN
