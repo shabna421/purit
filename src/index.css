@@ -13,3 +13,8 @@
   --color-orange-900: #14532d;
   --color-orange-950: #052e16;
 }
+
+.pin-input-masked {
+  -webkit-text-security: disc;
+}
+

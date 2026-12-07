@@ -24,12 +24,17 @@ import {
   Tag,
   Receipt,
   Sparkles,
+  EyeOff,
 } from 'lucide-react';
 import { useTenancy } from '../contexts';
 import { useRealtimeData } from '../contexts/RealtimeDataContext';
 import { formatCurrency } from '../utils/currency';
 import { getItemDisplayName } from '../utils/items';
 import { PremiumDateRangePicker } from '../components/PremiumDateRangePicker';
+import { PasscodeUnlockCard } from '../components/PasscodeUnlockCard';
+import { readSessionFlag, writeSessionFlag } from '../utils/passcodeLock';
+
+const PRODUCT_INSIGHTS_UNLOCKED_STORAGE_KEY = 'purit_product_insights_unlocked';
 
 type DateFilterPreset = 'today' | 'this-week' | 'this-month' | 'custom';
 type SortField = 'quantity' | 'revenue' | 'name';
@@ -51,6 +56,9 @@ export interface ProductInsightItem {
 export function ProductInsightsPage() {
   const { currentOrg } = useTenancy();
   const { items: rawItems, categories, sales, loading } = useRealtimeData();
+  const [isUnlocked, setIsUnlocked] = useState<boolean>(() =>
+    readSessionFlag(PRODUCT_INSIGHTS_UNLOCKED_STORAGE_KEY)
+  );
 
   // 1. Date Filter State
   const [filterPreset, setFilterPreset] = useState<DateFilterPreset>('this-month');
@@ -303,6 +311,30 @@ export function ProductInsightsPage() {
 
   const currency = currentOrg?.settings?.currency || 'INR';
 
+  const handleUnlock = () => {
+    setIsUnlocked(true);
+    writeSessionFlag(PRODUCT_INSIGHTS_UNLOCKED_STORAGE_KEY, true);
+  };
+
+  const handleLock = () => {
+    setIsUnlocked(false);
+    writeSessionFlag(PRODUCT_INSIGHTS_UNLOCKED_STORAGE_KEY, false);
+  };
+
+  if (!isUnlocked) {
+    return (
+      <div className="flex min-h-[60vh] items-center justify-center px-4 py-8">
+        <PasscodeUnlockCard
+          title="Unlock Product Insights"
+          subtitle="Enter password to view product insights"
+          inputId="product-insights-unlock-password-input"
+          inputName="product-insights-unlock"
+          onUnlock={handleUnlock}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-3 sm:space-y-5">
       {/* ── Page Header ── */}
@@ -315,6 +347,14 @@ export function ProductInsightsPage() {
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-900">Product Insights</h1>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={handleLock}
+          className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 px-3.5 py-2 text-xs sm:text-sm font-semibold text-zinc-700 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98]"
+        >
+          <EyeOff className="w-4 h-4 text-zinc-500" />
+          <span>Lock</span>
+        </button>
       </div>
 
       {/* ── Top Bar: Date Range Filter Tabs ── */}
