@@ -12,6 +12,7 @@ import {
 } from '../types';
 import { isValidQuantityForUnit } from '../utils/quantity';
 import {
+  cacheKnownCustomerNames,
   clearDeletedCustomerCaches,
   escapeLikePattern,
   sortCustomersNewestFirst,
@@ -20,6 +21,7 @@ import {
   unlinkDeletedCircleRestaurantRecord,
 } from '../utils/customers';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
+import { orgService } from './orgService';
 
 export interface RealtimeInvoiceSnapshot {
   sale: Sale;
@@ -75,7 +77,9 @@ export const saleService = {
       console.error('Error fetching customers:', error);
       throw new Error(error.message);
     }
-    return sortCustomersNewestFirst((data || []) as Customer[], { reverseInput: true });
+    const sorted = sortCustomersNewestFirst((data || []) as Customer[], { reverseInput: true });
+    cacheKnownCustomerNames(orgId, sorted);
+    return sorted;
   },
 
   async getCustomer(orgId: string, customerId: string): Promise<Customer | null> {
@@ -126,6 +130,7 @@ export const saleService = {
       console.error('Error creating customer:', error);
       throw new Error(error.message);
     }
+    cacheKnownCustomerNames(orgId, [newCustomer]);
     notifyDataChanged('customers', orgId, 'insert');
     return newCustomer;
   },
@@ -405,6 +410,7 @@ export const saleService = {
       ...cleanData,
     };
 
+    cacheKnownCustomerNames(orgId, [updatedCustomer]);
     syncDispenserCustomerNames(orgId, updatedCustomer, existingCustomer as Customer | null);
 
     try {
@@ -456,6 +462,16 @@ export const saleService = {
 
     const targetOrgId = customer.orgId || orgId;
     const orgPattern = escapeLikePattern(orgId);
+    const originalCustomerName = (customer.name || customer.shopName || '').trim();
+
+    if (originalCustomerName) {
+      cacheKnownCustomerNames(orgId, [{ id: customerId, name: originalCustomerName }]);
+      try {
+        await orgService.recordDeletedCustomerName(orgId, customerId, originalCustomerName);
+      } catch (recordErr) {
+        console.warn('Non-fatal error recording deleted customer name:', recordErr);
+      }
+    }
 
     // 1. Clean up customer-specific payment ledger sub-records
     const { error: paymentsCleanErr } = await supabase

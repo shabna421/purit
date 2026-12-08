@@ -7,6 +7,7 @@ import { Sale, Item, Customer, InventoryLocation, PaymentRecord } from '../types
 import { Printer, ArrowLeft, Download, Loader2, Package, FileText } from 'lucide-react';
 import { format } from 'date-fns';
 import { getItemDisplayName, getItemSkuLabel } from '../utils/items';
+import { resolveSaleCustomerDisplayName } from '../utils/customers';
 import { createInvoicePdfBlob, downloadInvoicePdf, printPdfBlob } from '../utils/reporting';
 
 function formatQuantity(value: number) {
@@ -201,7 +202,14 @@ export const InvoicePage: React.FC = () => {
       invoiceTitle: 'Sales Invoice',
       invoiceNumber: customInvoiceNumber,
       currencyCode: currentOrg.settings.currency,
-      customerName: freshCustomer?.name || 'Walk-in Customer',
+      customerName: resolveSaleCustomerDisplayName({
+        customerId: freshSale.customerId,
+        customers: freshCustomer ? [freshCustomer] : [],
+        deletedCustomerNames: currentOrg.settings.deletedCustomerNames,
+        orgId: currentOrg.id,
+        saleCustomerName: freshSale.customerName,
+        fallbackLabel: 'Unknown Customer',
+      }),
       customerAddress: freshCustomer?.address || 'N/A',
       customerPhone: freshCustomer?.phone,
       customerEmail: freshCustomer?.email,
@@ -323,6 +331,14 @@ export const InvoicePage: React.FC = () => {
   const totalOutstanding = snapshot ? snapshot.totalOutstanding : (oldDueAmount + currentBillDueAmount);
   const grandTotalPayable = totalOutstanding;
   const paidStatus = snapshot ? snapshot.paidStatus : (currentBillDueAmount <= 0.001 ? 'PAID' : (paidAmount > 0.001 ? 'PARTIALLY PAID' : 'UNPAID'));
+  const resolvedBillToName = resolveSaleCustomerDisplayName({
+    customerId: sale.customerId,
+    customers: customer ? [customer] : [],
+    deletedCustomerNames: currentOrg.settings.deletedCustomerNames,
+    orgId: currentOrg.id,
+    saleCustomerName: sale.customerName,
+    fallbackLabel: 'Unknown Customer',
+  });
   const totalInWords = numberToWords(
     includeOldBalance
       ? (totalOutstanding > 0 ? totalOutstanding : sale.totalAmount)
@@ -503,8 +519,8 @@ export const InvoicePage: React.FC = () => {
                   BILL TO
                 </div>
                 <div className="p-4 space-y-1 text-xs text-gray-600 leading-relaxed min-w-0 [word-break:break-word] [overflow-wrap:anywhere]">
-                  <p className="font-bold text-gray-900 text-sm mb-1 break-words [word-break:break-word] [overflow-wrap:anywhere]" title={customer?.name || 'Walk-in Customer'}>
-                    {customer?.name || 'Walk-in Customer'}
+                  <p className="font-bold text-gray-900 text-sm mb-1 break-words [word-break:break-word] [overflow-wrap:anywhere]" title={resolvedBillToName}>
+                    {resolvedBillToName}
                   </p>
                   {(customer?.shopName || customer?.route) && (
                     <p className="break-words [word-break:break-word] [overflow-wrap:anywhere]" title={customer?.shopName || customer?.route}>

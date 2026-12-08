@@ -1,6 +1,6 @@
 import { supabase } from '../supabaseClient';
 import { Organization, OrganizationSettings, Membership, Role } from '../types';
-import { generateId } from './dbUtils';
+import { generateId, notifyDataChanged } from './dbUtils';
 
 export const orgService = {
   async getOrganization(orgId: string): Promise<Organization | null> {
@@ -23,6 +23,14 @@ export const orgService = {
     const nextSettings = {
       ...currentSettings,
       ...settings,
+      ...(currentSettings.deletedCustomerNames || settings.deletedCustomerNames
+        ? {
+            deletedCustomerNames: {
+              ...(currentSettings.deletedCustomerNames || {}),
+              ...(settings.deletedCustomerNames || {}),
+            },
+          }
+        : {}),
       modules: {
         ...(currentSettings.modules || {}),
         ...(settings.modules || {}),
@@ -38,6 +46,18 @@ export const orgService = {
       console.error('Error updating organization settings:', error);
       throw new Error(error.message);
     }
+  },
+
+  async recordDeletedCustomerName(orgId: string, customerId: string, customerName: string): Promise<void> {
+    const trimmedName = customerName.trim();
+    if (!orgId || !customerId || !trimmedName) return;
+
+    await this.updateSettings(orgId, {
+      deletedCustomerNames: {
+        [customerId]: trimmedName,
+      },
+    });
+    notifyDataChanged('organizations', orgId, 'update', customerId);
   },
 
   async getMemberships(orgId: string): Promise<Membership[]> {

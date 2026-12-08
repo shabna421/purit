@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { supabase } from './supabaseClient';
-import { generateId } from './services/dbUtils';
+import { generateId, subscribeToDataChanges } from './services/dbUtils';
 import { User, Membership, Organization, OrganizationSettings } from './types';
 import { orgService } from './services/orgService';
 
@@ -282,7 +282,22 @@ export function TenancyProvider({ children }: { children: React.ReactNode }) {
       )
       .subscribe();
 
+    const unsubscribeLocal = subscribeToDataChanges((event) => {
+      if (event.table !== 'organizations') return;
+      if (event.orgId && event.orgId.toLowerCase() !== orgId.toLowerCase()) return;
+
+      void orgService.getOrganization(orgId).then((freshOrg) => {
+        if (!freshOrg) return;
+        const normalized = normalizeOrganization(freshOrg);
+        setCurrentOrg(normalized);
+        setOrgs((previous) => previous.map((entry) => (entry.id === normalized.id ? normalized : entry)));
+      }).catch((err) => {
+        console.warn('Failed refreshing organization settings:', err);
+      });
+    });
+
     return () => {
+      unsubscribeLocal();
       supabase.removeChannel(channel);
     };
   }, [currentOrg?.id]);

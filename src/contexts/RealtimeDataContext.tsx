@@ -3,6 +3,7 @@ import { supabase } from '../supabaseClient';
 import { useTenancy } from '../contexts';
 import { subscribeToDataChanges, notifyDataChanged } from '../services/dbUtils';
 import {
+  cacheKnownCustomerNames,
   clearDeletedCustomerCaches,
   escapeLikePattern,
   pruneStaleCustomerCaches,
@@ -179,6 +180,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       ) {
         const sorted = sortCustomersNewestFirst(data as Customer[], { reverseInput: true });
         setCustomers(sorted);
+        cacheKnownCustomerNames(orgId, sorted);
         pruneStaleCustomerCaches(orgId, sorted);
       }
     } catch (e) {
@@ -242,8 +244,10 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
     fetchPayments,
   ]);
 
+  const currentOrgId = currentOrg?.id ?? null;
+
   useEffect(() => {
-    if (!currentOrg) {
+    if (!currentOrgId) {
       activeOrgIdRef.current = null;
       setItems([]);
       setLocations([]);
@@ -259,7 +263,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       return;
     }
 
-    const orgId = currentOrg.id;
+    const orgId = currentOrgId;
     activeOrgIdRef.current = orgId;
     setLoading(true);
 
@@ -505,7 +509,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       if (activeChannel) supabase.removeChannel(activeChannel);
     };
   }, [
-    currentOrg,
+    currentOrgId,
     refreshAll,
     fetchItems,
     fetchLocations,

@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { saleService } from '../services/saleService';
+import { orgService } from '../services/orgService';
 import { gstFilingService } from '../services/gstFilingService';
 import { useTenancy } from '../contexts';
 import { useRealtimeData } from '../contexts/RealtimeDataContext';
@@ -33,6 +34,7 @@ import { getNextInvoiceNumber } from '../utils/invoice';
 import { getItemDisplayName } from '../utils/items';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import { getMinimumQuantity, getQuantityInputStep, isValidQuantityForUnit } from '../utils/quantity';
+import { resolveSaleCustomerDisplayName, cacheKnownCustomerNames } from '../utils/customers';
 import SuperDeleteConfirmModal from '../components/SuperDeleteConfirmModal';
 
 type EditableSaleLine = {
@@ -94,14 +96,57 @@ export default function SalesPage() {
   const [deletingSaleId, setDeletingSaleId] = useState<string | null>(null);
   const [saleToDelete, setSaleToDelete] = useState<Sale | null>(null);
   const [itemPickerValue, setItemPickerValue] = useState('');
+  const [editingDeletedName, setEditingDeletedName] = useState(false);
+  const [deletedNameDraft, setDeletedNameDraft] = useState('');
+  const [savingDeletedName, setSavingDeletedName] = useState(false);
 
   const selectedSale = useMemo(() => {
     return selectedSaleId ? sales.find((entry) => entry.id === selectedSaleId) ?? null : null;
   }, [selectedSaleId, sales]);
 
+  useEffect(() => {
+    setEditingDeletedName(false);
+    setDeletedNameDraft('');
+  }, [selectedSaleId]);
+
+  const isSelectedSaleDeletedCustomer = Boolean(
+    selectedSale && !customers.some((customer) => customer.id === selectedSale.customerId)
+  );
+
+  const handleSaveDeletedCustomerName = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!currentOrg || !selectedSale) return;
+    const trimmed = deletedNameDraft.trim();
+    if (!trimmed) {
+      notifyError('Enter a restaurant name');
+      return;
+    }
+
+    setSavingDeletedName(true);
+    try {
+      cacheKnownCustomerNames(currentOrg.id, [{ id: selectedSale.customerId, name: trimmed }]);
+      await orgService.recordDeletedCustomerName(currentOrg.id, selectedSale.customerId, trimmed);
+      setEditingDeletedName(false);
+      setDeletedNameDraft('');
+      success('Restaurant name saved for deleted customer sales');
+    } catch (error: any) {
+      notifyError(error?.message || 'Failed to save restaurant name');
+    } finally {
+      setSavingDeletedName(false);
+    }
+  };
+
   const taxRate = currentOrg?.settings?.taxEnabled ? (currentOrg.settings.taxRate || 0) : 0;
 
-  const getCustomerName = (id: string) => customers.find((customer) => customer.id === id)?.name || 'Unknown Customer';
+  const getCustomerName = (id: string, saleCustomerName?: string) =>
+    resolveSaleCustomerDisplayName({
+      customerId: id,
+      customers,
+      deletedCustomerNames: currentOrg?.settings?.deletedCustomerNames,
+      orgId: currentOrg?.id,
+      saleCustomerName,
+      fallbackLabel: 'Unknown Customer',
+    });
   const getLocationName = (id: string) => locations.find((location) => location.id === id)?.name || 'Unknown Location';
   const getItemObj = (id: string) => items.find((item) => item.id === id);
   const getDue = (sale: Sale) => Math.max(sale.totalAmount - sale.paidAmount, 0);
@@ -114,7 +159,7 @@ export default function SalesPage() {
   };
 
   const filteredSales = sales.filter((sale) => (
-    getCustomerName(sale.customerId).toLowerCase().includes(searchTerm.toLowerCase()) ||
+    getCustomerName(sale.customerId, sale.customerName).toLowerCase().includes(searchTerm.toLowerCase()) ||
     sale.id.toLowerCase().includes(searchTerm.toLowerCase())
   ));
 
@@ -345,7 +390,7 @@ export default function SalesPage() {
                       <ShoppingCart className="h-5 w-5" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="line-clamp-2 break-words text-sm font-bold text-zinc-900">{getCustomerName(sale.customerId)}</p>
+                      <p className="line-clamp-2 break-words text-sm font-bold text-zinc-900">{getCustomerName(sale.customerId, sale.customerName)}</p>
                       <p className="font-mono text-xs font-bold text-zinc-400">#{sale.id.slice(-6).toUpperCase()}</p>
                     </div>
                   </div>
@@ -470,7 +515,51 @@ export default function SalesPage() {
                 })()}
 
                 <div className="grid grid-cols-1 gap-3">
-                  <InfoRow icon={User} label="Customer" value={getCustomerName(selectedSale.customerId)} />
+                  <div className="space-y-2">
+                    <InfoRow icon={User} label="Customer" value={getCustomerName(selectedSale.customerId, selectedSale.customerName)} />
+                    {isSelectedSaleDeletedCustomer && !editingDeletedName && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const existing = currentOrg?.settings?.deletedCustomerNames?.[selectedSale.customerId] || '';
+                          setDeletedNameDraft(existing);
+                          setEditingDeletedName(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-orange-200 bg-orange-50 px-3 py-1.5 text-xs font-semibold text-orange-700 transition-colors hover:bg-orange-100"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        {currentOrg?.settings?.deletedCustomerNames?.[selectedSale.customerId]
+                          ? 'Edit original restaurant name'
+                          : 'Set original restaurant name'}
+                      </button>
+                    )}
+                    {isSelectedSaleDeletedCustomer && editingDeletedName && (
+                      <form onSubmit={handleSaveDeletedCustomerName} className="flex items-center gap-2 rounded-xl border border-orange-200 bg-orange-50/50 p-2.5">
+                        <input
+                          type="text"
+                          value={deletedNameDraft}
+                          onChange={(e) => setDeletedNameDraft(e.target.value)}
+                          placeholder="Enter original restaurant name..."
+                          autoFocus
+                          className="flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-900 focus:border-orange-500 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingDeletedName}
+                          className="rounded-lg bg-orange-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+                        >
+                          {savingDeletedName ? 'Saving...' : 'Save'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingDeletedName(false)}
+                          className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    )}
+                  </div>
                   <InfoRow icon={Calendar} label="Sale Date" value={format(selectedSale.timestamp, 'MMMM dd, yyyy - HH:mm')} />
                   <InfoRow icon={MapPin} label="Location" value={getLocationName(selectedSale.locationId)} />
                   <InfoRow icon={Receipt} label="Invoice Number" value={selectedSale.isGstBill && selectedSale.gstBillNumber ? selectedSale.gstBillNumber : `#${selectedSale.id.slice(-6).toUpperCase()}`} />
@@ -571,11 +660,19 @@ export default function SalesPage() {
                       placeholder="Select customer"
                       searchable
                       emptyMessage="No customers found."
-                      options={customers.map((customer) => ({
-                        value: customer.id,
-                        label: customer.name,
-                        keywords: `${customer.shopName || ''} ${customer.phone || ''} ${customer.route || ''}`,
-                      }))}
+                      options={[
+                        ...(!customers.some((c) => c.id === editingSale.customerId) && editingSale.customerId
+                          ? [{
+                              value: editingSale.customerId,
+                              label: getCustomerName(editingSale.customerId),
+                            }]
+                          : []),
+                        ...customers.map((customer) => ({
+                          value: customer.id,
+                          label: customer.name,
+                          keywords: `${customer.shopName || ''} ${customer.phone || ''} ${customer.route || ''}`,
+                        })),
+                      ]}
                     />
                   </div>
 

@@ -81,6 +81,101 @@ export function formatCustomerDisplayLabel(customer: Pick<Customer, 'name' | 'sh
   return name || shop || 'Unnamed Customer';
 }
 
+const KNOWN_CUSTOMER_NAMES_PREFIX = 'purit_known_customer_names_';
+
+function getKnownCustomerNameStorageKeys(orgId?: string): string[] {
+  if (!orgId) return [];
+  const lowerKey = `${KNOWN_CUSTOMER_NAMES_PREFIX}${orgId.toLowerCase()}`;
+  const exactKey = `${KNOWN_CUSTOMER_NAMES_PREFIX}${orgId}`;
+  return lowerKey === exactKey ? [lowerKey] : [lowerKey, exactKey];
+}
+
+/**
+ * Persists a map of customerId -> customer name in localStorage so deleted
+ * customers' original names remain recoverable in sales views.
+ */
+export function cacheKnownCustomerNames(
+  orgId: string | undefined,
+  customers: Array<Pick<Customer, 'id'> & Partial<Pick<Customer, 'name' | 'shopName'>>>
+): void {
+  if (typeof window === 'undefined' || !orgId || !Array.isArray(customers) || customers.length === 0) {
+    return;
+  }
+
+  const storageKey = `${KNOWN_CUSTOMER_NAMES_PREFIX}${orgId.toLowerCase()}`;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const existing: Record<string, string> = raw ? JSON.parse(raw) : {};
+    let changed = false;
+
+    for (const customer of customers) {
+      if (!customer?.id) continue;
+      const displayName = (customer.name || customer.shopName || '').trim();
+      if (displayName && existing[customer.id] !== displayName) {
+        existing[customer.id] = displayName;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      localStorage.setItem(storageKey, JSON.stringify(existing));
+    }
+  } catch (err) {
+    console.warn('Failed caching known customer names:', err);
+  }
+}
+
+export function getCachedKnownCustomerName(orgId: string | undefined, customerId: string): string {
+  if (typeof window === 'undefined' || !orgId || !customerId) return '';
+
+  for (const storageKey of getKnownCustomerNameStorageKeys(orgId)) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const matched = typeof parsed?.[customerId] === 'string' ? parsed[customerId].trim() : '';
+      if (matched) return matched;
+    } catch {
+      // Ignore malformed localStorage values
+    }
+  }
+
+  return '';
+}
+
+export function resolveSaleCustomerDisplayName({
+  customerId,
+  customers,
+  deletedCustomerNames,
+  orgId,
+  saleCustomerName,
+  fallbackLabel = 'Unknown Customer',
+}: {
+  customerId: string;
+  customers: Customer[];
+  deletedCustomerNames?: Record<string, string>;
+  orgId?: string;
+  saleCustomerName?: string;
+  fallbackLabel?: string;
+}): string {
+  const activeCustomer = customers.find((customer) => customer.id === customerId);
+  if (activeCustomer) {
+    const activeName = (activeCustomer.name || activeCustomer.shopName || '').trim();
+    return activeName || fallbackLabel;
+  }
+
+  const originalName =
+    (typeof deletedCustomerNames?.[customerId] === 'string' ? deletedCustomerNames[customerId].trim() : '') ||
+    (typeof saleCustomerName === 'string' ? saleCustomerName.trim() : '') ||
+    getCachedKnownCustomerName(orgId, customerId);
+
+  if (originalName) {
+    return `${fallbackLabel} (${originalName})`;
+  }
+
+  return fallbackLabel;
+}
+
 /**
  * Updates cached customerName values inside localStorage dispenser records (`purit_dispensers_<orgId>`)
  * whenever a customer's name or shopName is edited in Purit ERP.

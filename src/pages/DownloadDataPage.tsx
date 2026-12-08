@@ -112,8 +112,12 @@ export function DownloadDataPage() {
   );
 
   const { rows: previewRows, summary: previewSummary } = useMemo(
-    () => buildSalesExportData(matchingSales, customersById, itemsById),
-    [matchingSales, customersById, itemsById]
+    () =>
+      buildSalesExportData(matchingSales, customersById, itemsById, {
+        deletedCustomerNames: currentOrg?.settings?.deletedCustomerNames,
+        orgId: currentOrg?.id,
+      }),
+    [matchingSales, customersById, itemsById, currentOrg]
   );
 
   const previewFilename = useMemo(
@@ -162,6 +166,8 @@ export function DownloadDataPage() {
         sellerEmail: currentOrg?.settings?.email,
         sellerGstin: currentOrg?.settings?.gstin,
         currencyCode: currency,
+        deletedCustomerNames: currentOrg?.settings?.deletedCustomerNames,
+        orgId: currentOrg?.id,
       });
       success(`Downloaded ${result.count} ${result.count === 1 ? 'bill' : 'bills'} to ${result.filename}`);
     } catch (err: any) {

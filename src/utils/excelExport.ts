@@ -9,6 +9,7 @@ import {
 } from 'date-fns';
 import { Customer, Item, Sale } from '../types';
 import { getItemDisplayName } from './items';
+import { getCachedKnownCustomerName } from './customers';
 import { downloadSalesReportPdf, SalesReportPdfRow } from './reporting';
 import {
   getRecordTimestampMs,
@@ -163,7 +164,11 @@ export function formatSaleItemsSummary(sale: Sale, itemsById: Map<string, Item>)
 export function buildSalesExportData(
   sales: Sale[],
   customersById: Map<string, Customer>,
-  itemsById: Map<string, Item>
+  itemsById: Map<string, Item>,
+  options?: {
+    deletedCustomerNames?: Record<string, string>;
+    orgId?: string;
+  }
 ): { rows: SalesPreviewRow[]; summary: SalesExportSummary } {
   let subtotalSum = 0;
   let taxSum = 0;
@@ -174,6 +179,15 @@ export function buildSalesExportData(
 
   const rows: SalesPreviewRow[] = sales.map((sale) => {
     const customer = customersById.get(sale.customerId);
+    const deletedName =
+      options?.deletedCustomerNames?.[sale.customerId]?.trim() ||
+      sale.customerName?.trim() ||
+      getCachedKnownCustomerName(options?.orgId, sale.customerId);
+    const resolvedCustomerName = customer
+      ? customer.name || customer.shopName || 'Unknown Customer'
+      : deletedName
+        ? `Unknown Customer (${deletedName})`
+        : 'Walk-in Customer';
     const timestampMs = getRecordTimestampMs(sale);
     const grandTotal = roundCurrency(getSaleTotalAmount(sale as Sale & Record<string, any>));
     const taxAmount = roundCurrency(Number(sale.taxAmount ?? sale.gstAmount) || 0);
@@ -195,7 +209,7 @@ export function buildSalesExportData(
       dateLabel: timestampMs !== null ? format(timestampMs, 'dd MMM yyyy') : '-',
       timeLabel: timestampMs !== null ? format(timestampMs, 'HH:mm') : '',
       billNo: getInvoiceNumberLabel(sale),
-      customerName: customer?.name || 'Walk-in Customer',
+      customerName: resolvedCustomerName,
       customerShopName: customer?.shopName || undefined,
       itemsList,
       itemsSummary: itemsList.join(', '),
@@ -275,6 +289,8 @@ export function exportSalesToPdf({
   sellerEmail,
   sellerGstin,
   currencyCode,
+  deletedCustomerNames,
+  orgId,
 }: {
   sales: Sale[];
   customers: Customer[];
@@ -288,11 +304,16 @@ export function exportSalesToPdf({
   sellerEmail?: string;
   sellerGstin?: string;
   currencyCode?: string;
+  deletedCustomerNames?: Record<string, string>;
+  orgId?: string;
 }): { filename: string; count: number; summary: SalesExportSummary } {
   const customersById = new Map(customers.map((customer) => [customer.id, customer]));
   const itemsById = new Map(items.map((item) => [item.id, item]));
 
-  const { rows, summary } = buildSalesExportData(sales, customersById, itemsById);
+  const { rows, summary } = buildSalesExportData(sales, customersById, itemsById, {
+    deletedCustomerNames,
+    orgId,
+  });
   const filename = buildSalesReportFilename(preset, startDate, endDate);
   const periodLabel = formatExportPeriodLabel(preset, startDate, endDate);
 

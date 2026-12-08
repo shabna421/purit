@@ -3,6 +3,7 @@ import { useTenancy } from '../contexts';
 import { useRealtimeData } from '../contexts/RealtimeDataContext';
 import { Sale } from '../types';
 import { formatCurrency } from '../utils/currency';
+import { resolveSaleCustomerDisplayName } from '../utils/customers';
 import {
   format,
   startOfDay,
@@ -92,11 +93,19 @@ export const SalesReportPage: React.FC = () => {
   }, [periodSales]);
 
   // 4. Search filter for list
-  const getCustomerName = (id: string) => customers.find((c) => c.id === id)?.name || 'Walk-in Customer';
+  const getCustomerName = (id: string, saleCustomerName?: string) =>
+    resolveSaleCustomerDisplayName({
+      customerId: id,
+      customers,
+      deletedCustomerNames: currentOrg?.settings?.deletedCustomerNames,
+      orgId: currentOrg?.id,
+      saleCustomerName,
+      fallbackLabel: 'Unknown Customer',
+    });
 
   const filteredList = useMemo(() => {
     return periodSales.filter((sale) => {
-      const custName = getCustomerName(sale.customerId).toLowerCase();
+      const custName = getCustomerName(sale.customerId, sale.customerName).toLowerCase();
       const idStr = sale.id.toLowerCase();
       const notesStr = (sale.notes || '').toLowerCase();
       const query = searchTerm.toLowerCase();
@@ -107,7 +116,7 @@ export const SalesReportPage: React.FC = () => {
         notesStr.includes(query)
       );
     });
-  }, [periodSales, searchTerm, customers]);
+  }, [periodSales, searchTerm, customers, currentOrg]);
 
   return (
     <div className="space-y-6">
@@ -286,7 +295,7 @@ export const SalesReportPage: React.FC = () => {
                             <User className="w-4 h-4" />
                           </div>
                           <div>
-                            <p className="font-semibold text-zinc-900">{getCustomerName(sale.customerId)}</p>
+                            <p className="font-semibold text-zinc-900">{getCustomerName(sale.customerId, sale.customerName)}</p>
                             {sale.notes && <p className="text-xs text-zinc-400 truncate max-w-xs">{sale.notes}</p>}
                           </div>
                         </div>

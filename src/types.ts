@@ -116,6 +116,7 @@ export interface OrganizationSettings {
   filingFrequency?: 'monthly' | 'quarterly';
   roundDecimals?: boolean;
   gstFiledMonths?: Record<string, { filedAt: number; arn?: string; notes?: string }>;
+  deletedCustomerNames?: Record<string, string>;
   modules: {
     purchases: boolean;
     sales: boolean;
@@ -264,6 +265,7 @@ export interface Sale {
   id: string;
   orgId: string;
   customerId: string;
+  customerName?: string;
   locationId: string;
   items: SaleLine[];
   previousDueAmount?: number;
