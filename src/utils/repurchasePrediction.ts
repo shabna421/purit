@@ -1,5 +1,6 @@
 import { Sale, Item } from '../types';
-import { startOfDay, format, isSameDay } from 'date-fns';
+import { startOfDay, format } from 'date-fns';
+import { isFiveLtrFoamItem } from './items';
 
 export type RepurchaseStatus = 'upcoming' | 'due_today' | 'overdue' | 'insufficient_history';
 export type PredictionConfidence = 'none' | 'initial' | 'moderate' | 'high';
@@ -113,6 +114,12 @@ export function calculateRepurchasePredictions(
       const qty = Number(line.quantity) || 0;
       if (qty <= 0) continue;
 
+      const catalogItem = productCatalog.get(line.itemId);
+      const inlineName = (line as { itemName?: string; name?: string }).itemName || (line as { name?: string }).name;
+      if (isFiveLtrFoamItem(catalogItem?.name) || isFiveLtrFoamItem(inlineName)) {
+        continue;
+      }
+
       let events = productEventsMap.get(line.itemId);
       if (!events) {
         events = [];
@@ -133,6 +140,7 @@ export function calculateRepurchasePredictions(
   for (const [itemId, rawEvents] of productEventsMap.entries()) {
     const item = productCatalog.get(itemId);
     const itemName = item?.name || `Product #${itemId.slice(-6).toUpperCase()}`;
+    if (isFiveLtrFoamItem(itemName)) continue;
     const unit = item?.unit || 'Unit';
     const categoryId = item?.categoryId;
     const sku = item?.sku;

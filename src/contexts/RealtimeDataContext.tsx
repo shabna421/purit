@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { supabase } from '../supabaseClient';
 import { useTenancy } from '../contexts';
 import { subscribeToDataChanges, notifyDataChanged } from '../services/dbUtils';
+import { saleService } from '../services/saleService';
 import {
   cacheKnownCustomerNames,
   clearDeletedCustomerCaches,
@@ -71,7 +72,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
       const { data, error } = await supabase
         .from('items')
         .select('*')
-        .eq('orgId', orgId)
+        .ilike('orgId', escapeLikePattern(orgId))
         .order('name');
       if (!error && data) setItems(data as Item[]);
     } catch (e) {
@@ -121,18 +122,12 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
   const fetchSales = useCallback(async (orgId: string) => {
     const fetchSeq = ++salesFetchSeqRef.current;
     try {
-      const { data, error } = await supabase
-        .from('sales')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('timestamp', { ascending: false });
+      const data = await saleService.getSales(orgId);
       if (
-        !error &&
-        data &&
         activeOrgIdRef.current === orgId &&
         fetchSeq === salesFetchSeqRef.current
       ) {
-        setSales(data as Sale[]);
+        setSales(data);
       }
     } catch (e) {
       console.error('Error fetching sales:', e);

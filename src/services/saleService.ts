@@ -22,6 +22,11 @@ import {
 } from '../utils/customers';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
 import { orgService } from './orgService';
+import {
+  getSaleHistoryTimestampMs,
+  isSaleMatchingCustomer,
+  SaleLike,
+} from '../utils/lastSoldPrice';
 
 export interface RealtimeInvoiceSnapshot {
   sale: Sale;
@@ -336,32 +341,66 @@ export const saleService = {
   },
 
   async getSales(orgId: string): Promise<Sale[]> {
-    const { data, error } = await supabase
-      .from('sales')
-      .select('*')
-      .eq('orgId', orgId)
-      .order('timestamp', { ascending: false });
+    const pageSize = 1000;
+    const allRows: Sale[] = [];
+    let offset = 0;
 
-    if (error) {
-      console.error('Error fetching sales:', error);
-      throw new Error(error.message);
+    while (true) {
+      const { data, error } = await supabase
+        .from('sales')
+        .select('*')
+        .ilike('orgId', escapeLikePattern(orgId))
+        .order('timestamp', { ascending: false })
+        .order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+
+      if (error) {
+        console.error('Error fetching sales:', error);
+        throw new Error(error.message);
+      }
+
+      const batch = (data || []) as Sale[];
+      if (batch.length === 0) break;
+      allRows.push(...batch);
+      offset += batch.length;
     }
-    return (data || []) as Sale[];
+
+    return allRows.sort(
+      (a, b) =>
+        getSaleHistoryTimestampMs(b as SaleLike) - getSaleHistoryTimestampMs(a as SaleLike)
+    );
   },
 
-  async getCustomerSales(orgId: string, customerId: string): Promise<Sale[]> {
-    const { data, error } = await supabase
-      .from('sales')
-      .select('*')
-      .eq('orgId', orgId)
-      .eq('customerId', customerId)
-      .order('timestamp', { ascending: false });
+  async getCustomerSales(
+    orgId: string,
+    customerId: string,
+    customerInfo?: { name?: string | null; shopName?: string | null }
+  ): Promise<Sale[]> {
+    const normalizedCustomerId = customerId.trim();
+    const hasExplicitNames = Boolean(
+      customerInfo?.name?.trim() || customerInfo?.shopName?.trim()
+    );
 
-    if (error) {
-      console.error('Error fetching customer sales:', error);
-      throw new Error(error.message);
-    }
-    return (data || []) as Sale[];
+    if (!normalizedCustomerId && !hasExplicitNames) return [];
+
+    const [allOrgSales, fetchedCustomer] = await Promise.all([
+      this.getSales(orgId),
+      !hasExplicitNames && normalizedCustomerId
+        ? this.getCustomer(orgId, normalizedCustomerId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const customerName = customerInfo?.name ?? fetchedCustomer?.name;
+    const customerShopName = customerInfo?.shopName ?? fetchedCustomer?.shopName;
+
+    return allOrgSales.filter((entry) =>
+      isSaleMatchingCustomer(
+        entry as SaleLike,
+        normalizedCustomerId,
+        customerName,
+        customerShopName
+      )
+    );
   },
 
   async getSalePaymentRecords(orgId: string, saleId: string): Promise<PaymentRecord[]> {

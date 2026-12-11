@@ -136,7 +136,9 @@ export function getRecordTimestampMs(record: Record<string, any> | null | undefi
   const candidates = [
     record.timestamp,
     record.saleDate,
+    record.sale_date,
     record.invoiceDate,
+    record.invoice_date,
     record.date,
     record.createdAt,
     record.created_at,

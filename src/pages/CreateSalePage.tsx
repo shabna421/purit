@@ -1,18 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTenancy } from '../contexts';
 import { useAuth } from '../contexts';
 import { useRealtimeData } from '../contexts/RealtimeDataContext';
 import { saleService } from '../services/saleService';
 import { inventoryService } from '../services/inventoryService';
+import { subscribeToDataChanges } from '../services/dbUtils';
 import { Customer, Item, Sale, SaleLine, InventoryLocation, StockSummary, PaymentRecord } from '../types';
-import { Plus, Minus, Trash2, Search, Loader2, ShoppingCart, X, Barcode, Camera, CheckCircle2, Printer, Download, AlertTriangle } from 'lucide-react';
+import { Plus, Minus, Trash2, Search, Loader2, ShoppingCart, X, Barcode, Camera, CheckCircle2, Printer, Download, AlertTriangle, History, Check } from 'lucide-react';
 import { gstFilingService } from '../services/gstFilingService';
 import { AnimatePresence, motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { useNotifications } from '../notifications';
 import { AppSelect } from '../components/AppSelect';
 import { getItemDisplayName, getItemSkuLabel } from '../utils/items';
+import { formatStatCurrency } from '../utils/currency';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import { format } from 'date-fns';
 import { createInvoicePdfBlob, downloadInvoicePdf, printPdfBlob } from '../utils/reporting';
@@ -24,6 +26,17 @@ import {
   supportsDecimalQuantity,
 } from '../utils/quantity';
 import { getNextInvoiceNumber } from '../utils/invoice';
+import {
+  buildLastSoldItemPricesMap,
+  extractSaleLineUnitPrice,
+  getLastSoldPriceForCartItem,
+  getSaleCustomerMatchReason,
+  getSaleHistoryTimestampMs,
+  isExcludedSale,
+  mergeCustomerAndRealtimeSales,
+  parseSaleItems,
+  SaleLike,
+} from '../utils/lastSoldPrice';
 
 type BarcodeDetectorLike = {
   detect: (source: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
@@ -161,7 +174,12 @@ const emptyCustomerForm: Partial<Customer> = {
 export const CreateSalePage: React.FC = () => {
   const { currentOrg } = useTenancy();
   const { user } = useAuth();
-  const { refreshData } = useRealtimeData();
+  const {
+    sales: realtimeSales,
+    customers: realtimeCustomers,
+    items: realtimeItems,
+    refreshData,
+  } = useRealtimeData();
   const { success, error: notifyError } = useNotifications();
   const [searchParams] = useSearchParams();
   const initialLocationId = searchParams.get('locationId');
@@ -170,8 +188,11 @@ export const CreateSalePage: React.FC = () => {
 
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [items, setItems] = useState<Item[]>([]);
+  const [catalogItems, setCatalogItems] = useState<Item[]>([]);
   const [locations, setLocations] = useState<InventoryLocation[]>([]);
   const [locationStock, setLocationStock] = useState<StockSummary[]>([]);
+  const [allSales, setAllSales] = useState<Sale[]>([]);
+  const [allSalesLoaded, setAllSalesLoaded] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState(initialCustomerId || '');
   const [selectedLocation, setSelectedLocation] = useState(initialLocationId || '');
   const [saleItems, setSaleItems] = useState<Partial<SaleLine>[]>([]);
@@ -232,6 +253,10 @@ export const CreateSalePage: React.FC = () => {
     if (currentOrg) {
       saleService.getCustomers(currentOrg.id).then(setCustomers);
       inventoryService.getItems(currentOrg.id).then(setItems);
+      inventoryService
+        .getItems(currentOrg.id, { includeDeleted: true })
+        .then(setCatalogItems)
+        .catch(() => {});
       inventoryService.getLocations(currentOrg.id).then(locs => {
         setLocations(locs);
         if (!selectedLocation) {
@@ -261,6 +286,10 @@ export const CreateSalePage: React.FC = () => {
       if (currentOrg) {
         saleService.getCustomers(currentOrg.id).then(setCustomers);
         inventoryService.getItems(currentOrg.id).then(setItems);
+        inventoryService
+          .getItems(currentOrg.id, { includeDeleted: true })
+          .then(setCatalogItems)
+          .catch(() => {});
         if (selectedLocation) {
           inventoryService.getStockByLocation(currentOrg.id, selectedLocation).then(setLocationStock).catch(() => {});
         }
@@ -269,6 +298,176 @@ export const CreateSalePage: React.FC = () => {
     window.addEventListener('purit_data_changed', handleDataChanged);
     return () => window.removeEventListener('purit_data_changed', handleDataChanged);
   }, [currentOrg, selectedLocation]);
+
+  const selectedCustomerRecord = useMemo(() => {
+    const normalizedId = selectedCustomer.trim();
+    if (!normalizedId) return null;
+    return (
+      customers.find((customer) => customer.id === normalizedId) ||
+      realtimeCustomers.find((customer) => customer.id === normalizedId) ||
+      null
+    );
+  }, [customers, realtimeCustomers, selectedCustomer]);
+
+  useEffect(() => {
+    if (!currentOrg?.id) {
+      setAllSales([]);
+      setAllSalesLoaded(false);
+      return;
+    }
+
+    let cancelled = false;
+    const orgId = currentOrg.id;
+
+    const loadAllSales = async () => {
+      try {
+        const fullSalesHistory = await saleService.getSales(orgId);
+        const nonCancelledSales = fullSalesHistory.filter(
+          (entry) => !isExcludedSale(entry as SaleLike)
+        );
+        if (!cancelled) {
+          setAllSales(nonCancelledSales);
+          setAllSalesLoaded(true);
+        }
+      } catch (error) {
+        console.error('Error loading full sales history:', error);
+      }
+    };
+
+    void loadAllSales();
+
+    const unsubscribeSales = subscribeToDataChanges((event) => {
+      if (event.orgId && event.orgId.toLowerCase() !== orgId.toLowerCase()) return;
+      if (!event.table || event.table === 'sales') {
+        void loadAllSales();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribeSales();
+    };
+  }, [currentOrg?.id]);
+
+  const allItemsById = useMemo(() => {
+    const map = new Map<string, Item>();
+    for (const entry of realtimeItems) {
+      if (entry?.id) map.set(entry.id, entry);
+    }
+    for (const entry of catalogItems) {
+      if (entry?.id) map.set(entry.id, entry);
+    }
+    for (const entry of items) {
+      if (entry?.id) map.set(entry.id, entry);
+    }
+    return map;
+  }, [catalogItems, items, realtimeItems]);
+
+  const nonCancelledSales = useMemo(() => {
+    return mergeCustomerAndRealtimeSales(allSales, realtimeSales).filter(
+      (entry) => !isExcludedSale(entry as SaleLike)
+    );
+  }, [allSales, realtimeSales]);
+
+  const lastSoldItemPrices = useMemo(() => {
+    if (!selectedCustomer) return new Map();
+    return buildLastSoldItemPricesMap(
+      nonCancelledSales,
+      {
+        id: selectedCustomer,
+        name: selectedCustomerRecord?.name,
+        shopName: selectedCustomerRecord?.shopName,
+      },
+      allItemsById
+    );
+  }, [
+    allItemsById,
+    nonCancelledSales,
+    selectedCustomer,
+    selectedCustomerRecord?.name,
+    selectedCustomerRecord?.shopName,
+  ]);
+
+  useEffect(() => {
+    if (!selectedCustomer || (!allSalesLoaded && nonCancelledSales.length === 0)) {
+      return;
+    }
+
+    const matchedSales = nonCancelledSales
+      .map((sale) => {
+        const matchReason = getSaleCustomerMatchReason(
+          sale,
+          selectedCustomer,
+          selectedCustomerRecord?.name,
+          selectedCustomerRecord?.shopName
+        );
+        if (!matchReason) return null;
+
+        const timestampMs = getSaleHistoryTimestampMs(sale);
+        const rawLines = parseSaleItems(sale);
+        return {
+          id: sale.id,
+          matchReason,
+          timestampMs,
+          date: timestampMs > 0 ? new Date(timestampMs).toISOString() : 'unknown-date',
+          customerId: sale.customerId ?? sale.customer_id ?? null,
+          customerName:
+            sale.customerName ??
+            sale.customer_name ??
+            (typeof sale.customer === 'string' ? sale.customer : null),
+          shopName:
+            sale.shopName ??
+            sale.shop_name ??
+            sale.customerShopName ??
+            sale.customer_shop_name ??
+            null,
+          items: rawLines.map((line) => ({
+            itemId:
+              line.itemId ??
+              line.productId ??
+              line.item_id ??
+              line.product_id ??
+              line.id ??
+              null,
+            name:
+              line.name ??
+              line.itemName ??
+              line.productName ??
+              line.item_name ??
+              line.product_name ??
+              null,
+            rawUnitPrice: line.unitPrice ?? null,
+            rawPrice: line.price ?? null,
+            rawRate: line.rate ?? null,
+            rawSellingPrice: line.sellingPrice ?? null,
+            extractedUnitPrice: extractSaleLineUnitPrice(line),
+          })),
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      .sort((a, b) => b.timestampMs - a.timestampMs);
+
+    console.log('[LastSoldPrice Debug] Matched customer sales:', {
+      customer: {
+        id: selectedCustomer,
+        name: selectedCustomerRecord?.name ?? null,
+        shopName: selectedCustomerRecord?.shopName ?? null,
+      },
+      allSalesLoaded,
+      totalNonCancelledOrgSales: nonCancelledSales.length,
+      matchedSalesCount: matchedSales.length,
+      matchedOlderSales: matchedSales.slice(1),
+      allMatchedSales: matchedSales,
+      resolvedLastSoldPrices: Array.from(lastSoldItemPrices.entries()),
+    });
+  }, [
+    allSalesLoaded,
+    lastSoldItemPrices,
+    nonCancelledSales,
+    selectedCustomer,
+    selectedCustomerRecord?.name,
+    selectedCustomerRecord?.shopName,
+  ]);
 
   useEffect(() => {
     setSaleItems(currentItems =>
@@ -591,12 +790,12 @@ export const CreateSalePage: React.FC = () => {
   const updateItem = (index: number, updates: Partial<SaleLine>) => {
     const newItems = [...saleItems];
     const item = { ...newItems[index], ...updates };
-    const unit = items.find((entry) => entry.id === item.itemId)?.unit;
+    const unit = (item.itemId ? allItemsById.get(item.itemId) : undefined)?.unit;
     if (item.quantity !== undefined) {
       item.quantity = Math.max(getMinimumQuantity(unit), item.quantity);
     }
     if (item.quantity !== undefined) {
-      item.subtotal = item.quantity * (item.unitPrice || 0);
+      item.subtotal = Math.round(((item.quantity * (item.unitPrice || 0)) + Number.EPSILON) * 100) / 100;
     }
     newItems[index] = item;
     setSaleItems(newItems);
@@ -1215,51 +1414,93 @@ export const CreateSalePage: React.FC = () => {
 
           <div className="space-y-4">
             {saleItems.map((si, index) => {
-              const item = items.find(i => i.id === si.itemId);
+              const item =
+                items.find(i => i.id === si.itemId) ||
+                realtimeItems.find(i => i.id === si.itemId) ||
+                allItemsById.get(si.itemId || '');
               const availableStock = getAvailableStock(si.itemId!);
               const quantityStep = getQuantityInputStep(item?.unit);
               const minimumQuantity = getMinimumQuantity(item?.unit);
+              const lastSoldPrice = getLastSoldPriceForCartItem(lastSoldItemPrices, si, item);
+              const isLastSoldPriceApplied =
+                lastSoldPrice !== undefined &&
+                si.unitPrice !== undefined &&
+                si.unitPrice !== null &&
+                Number.isFinite(Number(si.unitPrice)) &&
+                Math.abs(Number(si.unitPrice) - lastSoldPrice.unitPrice) < 0.001;
+              const lastSoldDateLabel =
+                lastSoldPrice && Number.isFinite(lastSoldPrice.timestamp) && lastSoldPrice.timestamp > 0
+                  ? format(lastSoldPrice.timestamp, 'MMM dd, yyyy')
+                  : '';
               return (
-                <div key={si.itemId} className="flex items-start gap-4 p-3 bg-gray-50 rounded-lg">
-                  <div className="flex-1">
-                    <div className="font-medium">{getItemDisplayName(item)}</div>
-                    <div className="text-xs text-gray-500">
+                <div
+                  key={si.itemId || index}
+                  className="flex flex-col sm:flex-row sm:items-start gap-3 sm:gap-4 p-3 bg-gray-50 rounded-lg"
+                >
+                  <div className="flex-1 min-w-0">
+                    <div className="font-medium break-words">{getItemDisplayName(item)}</div>
+                    <div className="text-xs text-gray-500 break-words">
                       {item?.sku ? `SKU: ${item.sku}` : 'SKU: N/A'}
                       {barcodeEnabled && item?.barcode ? ` | Barcode: ${item.barcode}` : ''}
                     </div>
                     <div className="text-xs text-gray-500">
                       Available: {availableStock} {item?.unit} | Subtotal: {si.subtotal}
                     </div>
+                    {lastSoldPrice && (
+                      <button
+                        type="button"
+                        onClick={() => updateItem(index, { unitPrice: lastSoldPrice.unitPrice })}
+                        title={
+                          lastSoldDateLabel
+                            ? `Click to apply previous price from ${lastSoldDateLabel}`
+                            : 'Click to apply previous price'
+                        }
+                        className={`mt-1.5 inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-1 sm:py-0.5 text-xs font-medium transition-colors cursor-pointer ${
+                          isLastSoldPriceApplied
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : 'border-orange-200 bg-orange-50 text-orange-700 hover:bg-orange-100 hover:border-orange-300'
+                        }`}
+                      >
+                        <History className="w-3 h-3 shrink-0" />
+                        <span>
+                          Last sold: {formatStatCurrency(lastSoldPrice.unitPrice, currentOrg?.settings?.currency)}
+                        </span>
+                        {isLastSoldPriceApplied && <Check className="w-3 h-3 shrink-0" />}
+                      </button>
+                    )}
                   </div>
-                  <div className="w-24">
-                    <label className="block text-[10px] uppercase text-gray-400 font-bold">Qty</label>
-                    <input
-                      type="number"
-                      min={String(minimumQuantity)}
-                      step={String(quantityStep)}
-                      value={formatNumericInput(si.quantity)}
-                      placeholder="0"
-                      onChange={(e) => updateItem(index, { quantity: parseNumericInput(e.target.value) })}
-                      className="w-full p-1 border rounded"
-                    />
+                  <div className="flex items-end gap-3 sm:shrink-0">
+                    <div className="flex-1 sm:flex-none sm:w-24">
+                      <label className="block text-[10px] uppercase text-gray-400 font-bold">Qty</label>
+                      <input
+                        type="number"
+                        min={String(minimumQuantity)}
+                        step={String(quantityStep)}
+                        value={formatNumericInput(si.quantity)}
+                        placeholder="0"
+                        onChange={(e) => updateItem(index, { quantity: parseNumericInput(e.target.value) })}
+                        className="w-full p-1.5 sm:p-1 border rounded bg-white"
+                      />
+                    </div>
+                    <div className="flex-1 sm:flex-none sm:w-24">
+                      <label className="block text-[10px] uppercase text-gray-400 font-bold">Price</label>
+                      <input
+                        type="number"
+                        value={formatNumericInput(si.unitPrice)}
+                        placeholder="0"
+                        onChange={(e) => updateItem(index, { unitPrice: parseNumericInput(e.target.value) })}
+                        className="w-full p-1.5 sm:p-1 border rounded bg-white"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeItem(index)}
+                      aria-label="Remove item"
+                      className="mb-0.5 sm:mt-4 p-1.5 sm:p-1 text-red-500 hover:bg-red-50 rounded shrink-0"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
-                  <div className="w-24">
-                    <label className="block text-[10px] uppercase text-gray-400 font-bold">Price</label>
-                    <input
-                      type="number"
-                      value={formatNumericInput(si.unitPrice)}
-                      placeholder="0"
-                      onChange={(e) => updateItem(index, { unitPrice: parseNumericInput(e.target.value) })}
-                      className="w-full p-1 border rounded"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => removeItem(index)}
-                    className="mt-4 p-1 text-red-500 hover:bg-red-50 rounded"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
                 </div>
               );
             })}
