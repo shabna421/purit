@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS public.expense_entries (
   name TEXT NOT NULL,
   type TEXT NOT NULL DEFAULT 'expense',
   category TEXT NOT NULL,
+  "handledBy" TEXT,
   note TEXT,
   "attachmentName" TEXT,
   "attachmentDataUrl" TEXT,
@@ -215,6 +216,9 @@ CREATE TABLE IF NOT EXISTS public.expense_entries (
   "userId" TEXT NOT NULL,
   "userRole" TEXT
 );
+
+ALTER TABLE public.expense_entries
+  ADD COLUMN IF NOT EXISTS "handledBy" TEXT;
 
 -- 17. Trucks
 CREATE TABLE IF NOT EXISTS public.trucks (
@@ -332,3 +336,5 @@ BEGIN
     END;
   END LOOP;
 END $$;
+
+NOTIFY pgrst, 'reload schema';

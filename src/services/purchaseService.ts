@@ -1,6 +1,7 @@
 import { supabase } from '../supabaseClient';
 import { Supplier, Purchase, InventoryTransaction, PaymentRecord } from '../types';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
+import { inventoryService } from './inventoryService';
 
 export const purchaseService = {
   async getSuppliers(orgId: string): Promise<Supplier[]> {
@@ -82,59 +83,53 @@ export const purchaseService = {
   },
 
   async createPurchase(orgId: string, purchaseData: Omit<Purchase, 'id' | 'timestamp'>): Promise<Purchase> {
-    // 1. Fetch supplier
-    const { data: supplier, error: supplierError } = await supabase
-      .from('suppliers')
-      .select('*')
-      .eq('id', purchaseData.supplierId)
-      .eq('orgId', orgId)
-      .maybeSingle();
+    const validLines = (purchaseData.items || []).filter(
+      (line) => line.itemId && Number(line.quantity) > 0
+    );
+    if (validLines.length === 0) {
+      throw new Error('Add at least one item to the purchase');
+    }
+    if (!purchaseData.locationId) {
+      throw new Error('Destination location is required');
+    }
 
-    if (supplierError || !supplier) {
+    // 1. Fetch supplier and items BEFORE any DB writes
+    const [supplierRes, snapshot] = await Promise.all([
+      supabase
+        .from('suppliers')
+        .select('*')
+        .eq('id', purchaseData.supplierId)
+        .eq('orgId', orgId)
+        .maybeSingle(),
+      inventoryService.getReconciledInventorySnapshot(orgId),
+    ]);
+
+    if (supplierRes.error || !supplierRes.data) {
       throw new Error('Supplier not found');
+    }
+    const supplier = supplierRes.data;
+
+    const itemsById = new Map(snapshot.items.map((entry) => [entry.id, entry]));
+    const latestCostByItem = new Map<string, number>();
+    for (const line of validLines) {
+      if (!itemsById.has(line.itemId)) {
+        throw new Error(`Item ${line.itemId} not found`);
+      }
+      latestCostByItem.set(line.itemId, line.unitCost);
     }
 
     const currentBalance = supplier.balance || 0;
     const outstandingAmount = purchaseData.totalAmount - purchaseData.paidAmount;
 
-    // 2. Fetch all items and their location stock
-    const lineDetails = await Promise.all(
-      purchaseData.items.map(async (line) => {
-        const { data: item, error: itemErr } = await supabase
-          .from('items')
-          .select('*')
-          .eq('id', line.itemId)
-          .eq('orgId', orgId)
-          .maybeSingle();
-
-        if (itemErr || !item) {
-          throw new Error(`Item ${line.itemId} not found`);
-        }
-
-        const summaryId = `${line.itemId}_${purchaseData.locationId}`;
-        const { data: summary } = await supabase
-          .from('stock_summaries')
-          .select('*')
-          .eq('id', summaryId)
-          .maybeSingle();
-
-        return {
-          line,
-          item,
-          summaryId,
-          currentStock: item.currentStock || 0,
-          currentLocStock: summary?.quantity || 0,
-        };
-      })
-    );
-
-    // 3. Create Purchase record
+    // 2. Create Purchase record
     const purchaseId = generateId();
+    const purchaseTimestamp = Date.now();
     const purchase: Purchase = {
       ...purchaseData,
+      items: validLines,
       id: purchaseId,
       previousDueAmount: Math.max(currentBalance, 0),
-      timestamp: Date.now(),
+      timestamp: purchaseTimestamp,
     };
 
     const { error: purchaseError } = await supabase
@@ -146,7 +141,7 @@ export const purchaseService = {
       throw new Error(purchaseError.message);
     }
 
-    // 4. Update Supplier balance if credit
+    // 3. Update Supplier balance if credit
     if (outstandingAmount > 0) {
       const nextBalance = currentBalance + outstandingAmount;
       await supabase
@@ -165,7 +160,7 @@ export const purchaseService = {
         balanceAfter: nextBalance,
         paymentMethod: purchaseData.paymentType === 'cash' ? 'cash' : 'bank',
         referenceId: purchase.id,
-        timestamp: Date.now(),
+        timestamp: purchaseTimestamp,
         userId: purchaseData.userId,
         notes: purchaseData.notes || 'Product purchase',
       };
@@ -173,47 +168,46 @@ export const purchaseService = {
       await supabase.from('payments').insert(paymentRecord);
     }
 
-    // 5. Update Stock and generate Inventory Transactions for each item
-    for (const { line, item, summaryId, currentStock, currentLocStock } of lineDetails) {
-      // Update item current stock and base price
-      await supabase
-        .from('items')
-        .update({
-          currentStock: currentStock + line.quantity,
-          basePrice: line.unitCost,
-        })
-        .eq('id', line.itemId)
-        .eq('orgId', orgId);
+    // 4. Update item basePrice and insert PURCHASE_IN inventory transactions
+    await Promise.all(
+      Array.from(latestCostByItem.entries()).map(([itemId, basePrice]) =>
+        supabase
+          .from('items')
+          .update({ basePrice })
+          .eq('id', itemId)
+          .eq('orgId', orgId)
+      )
+    );
 
-      // Upsert location-wise stock
-      await supabase.from('stock_summaries').upsert({
-        id: summaryId,
-        orgId,
-        itemId: line.itemId,
-        locationId: purchaseData.locationId,
-        quantity: currentLocStock + line.quantity,
-      });
+    const txRows: InventoryTransaction[] = validLines.map((line) => ({
+      id: generateId(),
+      orgId,
+      itemId: line.itemId,
+      type: 'PURCHASE_IN',
+      destinationLocationId: purchaseData.locationId,
+      quantity: line.quantity,
+      unitCost: line.unitCost,
+      referenceId: purchase.id,
+      userId: purchaseData.userId,
+      timestamp: purchaseTimestamp,
+      status: 'completed',
+    }));
 
-      // Insert transaction audit
-      const invTrans: InventoryTransaction = {
-        id: generateId(),
-        orgId,
-        itemId: line.itemId,
-        type: 'PURCHASE_IN',
-        destinationLocationId: purchaseData.locationId,
-        quantity: line.quantity,
-        unitCost: line.unitCost,
-        referenceId: purchase.id,
-        userId: purchaseData.userId,
-        timestamp: Date.now(),
-        status: 'completed',
-      };
-      await supabase.from('transactions').insert(invTrans);
+    const { error: txError } = await supabase.from('transactions').insert(txRows);
+    if (txError) {
+      console.error('Error inserting purchase inventory transactions:', txError);
+      throw new Error(txError.message);
     }
+
+    // 5. Reconcile persisted currentStock & stock_summaries from ledger
+    await inventoryService.reconcileOrgStock(orgId, {
+      itemIds: Array.from(latestCostByItem.keys()),
+    });
 
     notifyDataChanged('purchases', orgId, 'insert');
     notifyDataChanged('suppliers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
+    notifyDataChanged('stock_summaries', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'insert');
     notifyDataChanged('payments', orgId, 'insert');
 

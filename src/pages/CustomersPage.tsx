@@ -5,20 +5,19 @@ import { useAuth } from '../contexts';
 import { useRealtimeData } from '../contexts/RealtimeDataContext';
 import { saleService } from '../services/saleService';
 import { inventoryService } from '../services/inventoryService';
-import { Customer, Item, PaymentRecord, Sale } from '../types';
+import { Customer, PaymentRecord, Sale } from '../types';
 import { calculateRepurchasePredictions, ProductRepurchasePrediction } from '../utils/repurchasePrediction';
 import { 
   Plus, Search, User, Users, Phone, MapPin, X, Loader2, Pencil, Wallet, HandCoins, RotateCcw, Calendar, 
   Trash2, BookOpen, Download, ShoppingCart, Coins, Clock, CreditCard, 
   BarChart2, FileText, MinusCircle, CircleDollarSign, MoreVertical, Repeat,
-  ArrowDownWideNarrow, Receipt, ExternalLink
+  ArrowDownWideNarrow
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { format, startOfMonth, endOfMonth, subMonths, parseISO, startOfDay, endOfDay } from 'date-fns';
 import { useNotifications } from '../notifications';
 import { formatCurrency, formatStatCurrency } from '../utils/currency';
 import { sortCustomersNewestFirst } from '../utils/customers';
-import { getItemDisplayName, isFiveLtrFoamItem } from '../utils/items';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import { CustomerLedgerModal } from '../components/CustomerLedgerModal';
 import { CustomerReorderTimelineTable } from '../components/repurchase/CustomerReorderTimelineTable';
@@ -62,120 +61,7 @@ const emptyCustomerForm: Partial<Customer> = {
   gstin: '',
 };
 
-type CustomerViewMode = 'all' | 'highest-due' | 'all-dues-items';
-
-interface DueBillItemDetail {
-  itemId: string;
-  itemName: string;
-  unit: string;
-  quantity: number;
-  unitPrice: number;
-  subtotal: number;
-}
-
-interface DueBillSummary {
-  id: string;
-  billNumber: string;
-  timestamp: number;
-  status: 'unpaid' | 'partial';
-  totalAmount: number;
-  paidAmount: number;
-  dueAmount: number;
-  items: DueBillItemDetail[];
-}
-
-interface SaleDueBreakdown {
-  rawDueAmount: number;
-  foamDueAmount: number;
-  otherDueAmount: number;
-  adjustedTotalAmount: number;
-  adjustedPaidAmount: number;
-  nonFoamItems: DueBillItemDetail[];
-  hadItems: boolean;
-}
-
-function computeSaleDueBreakdown(
-  sale: Sale,
-  productCatalogMap: Map<string, Item>
-): SaleDueBreakdown | null {
-  if (!sale.customerId || sale.status === 'cancelled') return null;
-  const totalAmount = Number(sale.totalAmount) || 0;
-  const paidAmount = sale.paymentType === 'cash' ? totalAmount : Math.max(0, Number(sale.paidAmount) || 0);
-  const rawDueAmount = Math.round((totalAmount - paidAmount) * 100) / 100;
-  if (rawDueAmount <= 0.001) return null;
-
-  const rawLines = sale.items || [];
-  const hadItems = rawLines.length > 0;
-  let foamSubtotal = 0;
-  let otherSubtotal = 0;
-  const nonFoamItems: DueBillItemDetail[] = [];
-
-  rawLines.forEach((line) => {
-    const product = productCatalogMap.get(line.itemId);
-    const rawName = product ? getItemDisplayName(product) : 'Unknown Item';
-    const itemName = rawName.replace(/\\/g, '').trim() || 'Unknown Item';
-    const quantity = Number(line.quantity) || 0;
-    const unitPrice = Number(line.unitPrice) || 0;
-    const subtotal = Number(line.subtotal) || quantity * unitPrice;
-
-    if (isFiveLtrFoamItem(product?.name) || isFiveLtrFoamItem(itemName)) {
-      foamSubtotal += subtotal;
-      return;
-    }
-
-    otherSubtotal += subtotal;
-    nonFoamItems.push({
-      itemId: line.itemId,
-      itemName,
-      unit: product?.unit || '',
-      quantity,
-      unitPrice,
-      subtotal,
-    });
-  });
-
-  const itemsSubtotal = foamSubtotal + otherSubtotal;
-  if (foamSubtotal <= 0 || itemsSubtotal <= 0) {
-    return {
-      rawDueAmount,
-      foamDueAmount: 0,
-      otherDueAmount: rawDueAmount,
-      adjustedTotalAmount: totalAmount,
-      adjustedPaidAmount: paidAmount,
-      nonFoamItems,
-      hadItems,
-    };
-  }
-
-  if (otherSubtotal <= 0 || nonFoamItems.length === 0) {
-    return {
-      rawDueAmount,
-      foamDueAmount: rawDueAmount,
-      otherDueAmount: 0,
-      adjustedTotalAmount: 0,
-      adjustedPaidAmount: 0,
-      nonFoamItems: [],
-      hadItems,
-    };
-  }
-
-  const foamRatio = foamSubtotal / itemsSubtotal;
-  const otherRatio = 1 - foamRatio;
-  const foamDueAmount = Math.round(rawDueAmount * foamRatio * 100) / 100;
-  const otherDueAmount = Math.round((rawDueAmount - foamDueAmount) * 100) / 100;
-  const adjustedTotalAmount = Math.round(totalAmount * otherRatio * 100) / 100;
-  const adjustedPaidAmount = Math.max(0, Math.round((adjustedTotalAmount - otherDueAmount) * 100) / 100);
-
-  return {
-    rawDueAmount,
-    foamDueAmount,
-    otherDueAmount,
-    adjustedTotalAmount,
-    adjustedPaidAmount,
-    nonFoamItems,
-    hadItems,
-  };
-}
+type CustomerViewMode = 'all' | 'highest-cash-due' | 'reorder-dues';
 
 export default function CustomersPage() {
   const navigate = useNavigate();
@@ -491,169 +377,45 @@ export default function CustomersPage() {
     }
   };
 
-  const { dueBillsByCustomerId, effectiveDueByCustomerId } = useMemo(() => {
-    const billsMap = new Map<string, DueBillSummary[]>();
-    const salesByCustomer = new Map<string, Sale[]>();
-
+  const salesByCustomerId = useMemo(() => {
+    const map = new Map<string, Sale[]>();
     (sales || []).forEach((sale) => {
-      if (!sale.customerId || sale.status === 'cancelled') return;
-      const list = salesByCustomer.get(sale.customerId);
+      if (!sale.customerId) return;
+      const list = map.get(sale.customerId);
       if (list) {
         list.push(sale);
       } else {
-        salesByCustomer.set(sale.customerId, [sale]);
-      }
-
-      const breakdown = computeSaleDueBreakdown(sale, productCatalogMap);
-      if (!breakdown) return;
-      if (breakdown.hadItems && breakdown.nonFoamItems.length === 0) return;
-      if (breakdown.otherDueAmount <= 0.001) return;
-
-      const billNumber =
-        sale.isGstBill && sale.gstBillNumber
-          ? sale.gstBillNumber
-          : `#${sale.id.slice(-8).toUpperCase()}`;
-
-      const summary: DueBillSummary = {
-        id: sale.id,
-        billNumber,
-        timestamp: sale.timestamp,
-        status: breakdown.adjustedPaidAmount > 0.001 ? 'partial' : 'unpaid',
-        totalAmount: breakdown.adjustedTotalAmount,
-        paidAmount: breakdown.adjustedPaidAmount,
-        dueAmount: breakdown.otherDueAmount,
-        items: breakdown.nonFoamItems,
-      };
-
-      const existing = billsMap.get(sale.customerId);
-      if (existing) {
-        existing.push(summary);
-      } else {
-        billsMap.set(sale.customerId, [summary]);
+        map.set(sale.customerId, [sale]);
       }
     });
+    return map;
+  }, [sales]);
 
-    billsMap.forEach((list) => {
-      list.sort((a, b) => b.timestamp - a.timestamp);
-    });
-
-    const paymentsByCustomer = new Map<string, PaymentRecord[]>();
-    (payments || []).forEach((payment) => {
-      if (payment.entityType !== 'customer' || !payment.entityId) return;
-      const list = paymentsByCustomer.get(payment.entityId);
-      if (list) {
-        list.push(payment);
-      } else {
-        paymentsByCustomer.set(payment.entityId, [payment]);
-      }
-    });
-
-    const effectiveDueMap = new Map<string, number>();
+  const repurchaseSummaryByCustomerId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateRepurchasePredictions>>();
+    const now = new Date();
     customers.forEach((customer) => {
-      const actualBalance = Number(customer.balance) || 0;
-      if (actualBalance <= 0.001) {
-        effectiveDueMap.set(customer.id, actualBalance);
-        return;
-      }
-
-      const custSales = salesByCustomer.get(customer.id) || [];
-      const custSaleIds = new Set(custSales.map((s) => s.id));
-      const custPayments = paymentsByCustomer.get(customer.id) || [];
-
-      type LedgerEvent =
-        | { kind: 'charge'; timestamp: number; order: 0; foamDue: number; otherDue: number }
-        | { kind: 'payment'; timestamp: number; order: 1; amount: number };
-
-      const events: LedgerEvent[] = [];
-
-      custSales.forEach((sale) => {
-        const breakdown = computeSaleDueBreakdown(sale, productCatalogMap);
-        if (!breakdown) return;
-        events.push({
-          kind: 'charge',
-          timestamp: Number(sale.timestamp) || 0,
-          order: 0,
-          foamDue: breakdown.foamDueAmount,
-          otherDue: breakdown.otherDueAmount,
-        });
-      });
-
-      custPayments.forEach((p) => {
-        if (p.direction === 'sale_due_added' || p.direction === 'sale_due_updated') {
-          return;
-        }
-        if (
-          p.direction === 'payment_received' ||
-          p.direction === 'write_off' ||
-          p.direction === 'return_refund'
-        ) {
-          if (p.direction === 'payment_received' && p.referenceId && custSaleIds.has(p.referenceId)) {
-            return;
-          }
-          events.push({
-            kind: 'payment',
-            timestamp: Number(p.timestamp) || 0,
-            order: 1,
-            amount: Math.max(0, Number(p.amount) || 0),
-          });
-          return;
-        }
-        events.push({
-          kind: 'charge',
-          timestamp: Number(p.timestamp) || 0,
-          order: 0,
-          foamDue: 0,
-          otherDue: Math.max(0, Number(p.amount) || 0),
-        });
-      });
-
-      events.sort((a, b) => a.timestamp - b.timestamp || a.order - b.order);
-
-      const openCharges: Array<{ foamDue: number; otherDue: number }> = [];
-      events.forEach((event) => {
-        if (event.kind === 'charge') {
-          openCharges.push({ foamDue: event.foamDue, otherDue: event.otherDue });
-          return;
-        }
-        let remainingPayment = event.amount;
-        while (remainingPayment > 0.001 && openCharges.length > 0) {
-          const head = openCharges[0];
-          const headTotal = head.foamDue + head.otherDue;
-          if (headTotal <= 0.001) {
-            openCharges.shift();
-            continue;
-          }
-          if (remainingPayment >= headTotal - 0.001) {
-            remainingPayment -= headTotal;
-            openCharges.shift();
-          } else {
-            const payRatio = remainingPayment / headTotal;
-            head.foamDue = Math.max(0, head.foamDue * (1 - payRatio));
-            head.otherDue = Math.max(0, head.otherDue * (1 - payRatio));
-            remainingPayment = 0;
-          }
-        }
-      });
-
-      const remainingFoamDue =
-        Math.round(openCharges.reduce((sum, charge) => sum + charge.foamDue, 0) * 100) / 100;
-      const effectiveDue =
-        Math.round(Math.max(0, actualBalance - remainingFoamDue) * 100) / 100;
-      effectiveDueMap.set(customer.id, effectiveDue);
+      const custSales = salesByCustomerId.get(customer.id) || [];
+      map.set(
+        customer.id,
+        calculateRepurchasePredictions(custSales, productCatalogMap, customer.id, now)
+      );
     });
+    return map;
+  }, [customers, salesByCustomerId, productCatalogMap]);
 
-    return {
-      dueBillsByCustomerId: billsMap,
-      effectiveDueByCustomerId: effectiveDueMap,
-    };
-  }, [customers, sales, payments, productCatalogMap]);
+  const customersWithCashDueCount = useMemo(
+    () => customers.filter((c) => (c.balance || 0) > 0).length,
+    [customers]
+  );
 
-  const customersWithDueCount = useMemo(
+  const customersWithReorderDueCount = useMemo(
     () =>
-      customers.filter(
-        (c) => (effectiveDueByCustomerId.get(c.id) ?? (c.balance || 0)) > 0.001
-      ).length,
-    [customers, effectiveDueByCustomerId]
+      customers.filter((c) => {
+        const summary = repurchaseSummaryByCustomerId.get(c.id);
+        return Boolean(summary && (summary.overdueCount > 0 || summary.dueTodayCount > 0));
+      }).length,
+    [customers, repurchaseSummaryByCustomerId]
   );
 
   const filteredCustomers = useMemo(() => {
@@ -671,21 +433,63 @@ export default function CustomersPage() {
       : customers;
 
     const newestFirst = sortCustomersNewestFirst(matched, { reverseInput: false });
-    const getEffectiveDue = (c: Customer) =>
-      effectiveDueByCustomerId.get(c.id) ?? (c.balance || 0);
 
-    if (viewMode === 'highest-due') {
-      return newestFirst.slice().sort((a, b) => getEffectiveDue(b) - getEffectiveDue(a));
+    if (viewMode === 'highest-cash-due') {
+      return newestFirst
+        .filter((c) => (c.balance || 0) > 0)
+        .sort((a, b) => (b.balance || 0) - (a.balance || 0));
     }
 
-    if (viewMode === 'all-dues-items') {
+    if (viewMode === 'reorder-dues') {
+      const getUrgencyMetrics = (customerId: string) => {
+        const summary = repurchaseSummaryByCustomerId.get(customerId);
+        if (!summary) {
+          return { maxOverdueDays: -1, overdueCount: 0, dueTodayCount: 0, totalOverdueDays: 0 };
+        }
+        const overduePredictions = summary.predictions.filter((p) => p.status === 'overdue');
+        const maxOverdueDays = overduePredictions.reduce(
+          (max, p) => Math.max(max, p.overdueDays || 0),
+          -1
+        );
+        const totalOverdueDays = overduePredictions.reduce(
+          (sum, p) => sum + (p.overdueDays || 0),
+          0
+        );
+        return {
+          maxOverdueDays,
+          overdueCount: summary.overdueCount,
+          dueTodayCount: summary.dueTodayCount,
+          totalOverdueDays,
+        };
+      };
+
       return newestFirst
-        .filter((c) => getEffectiveDue(c) > 0.001)
-        .sort((a, b) => getEffectiveDue(b) - getEffectiveDue(a));
+        .filter((c) => {
+          const summary = repurchaseSummaryByCustomerId.get(c.id);
+          return Boolean(summary && (summary.overdueCount > 0 || summary.dueTodayCount > 0));
+        })
+        .sort((a, b) => {
+          const metricsA = getUrgencyMetrics(a.id);
+          const metricsB = getUrgencyMetrics(b.id);
+
+          if (metricsB.maxOverdueDays !== metricsA.maxOverdueDays) {
+            return metricsB.maxOverdueDays - metricsA.maxOverdueDays;
+          }
+          if (metricsB.overdueCount !== metricsA.overdueCount) {
+            return metricsB.overdueCount - metricsA.overdueCount;
+          }
+          if (metricsB.totalOverdueDays !== metricsA.totalOverdueDays) {
+            return metricsB.totalOverdueDays - metricsA.totalOverdueDays;
+          }
+          if (metricsB.dueTodayCount !== metricsA.dueTodayCount) {
+            return metricsB.dueTodayCount - metricsA.dueTodayCount;
+          }
+          return 0;
+        });
     }
 
     return newestFirst;
-  }, [customers, searchTerm, viewMode, effectiveDueByCustomerId]);
+  }, [customers, searchTerm, viewMode, repurchaseSummaryByCustomerId]);
   const totalAmountToReceive = customers.reduce((sum, customer) => sum + (customer.balance || 0), 0);
 
   const openBalanceModal = (customer: Customer, action: 'collect-payment' | 'add-due' | 'write-off' = 'collect-payment') => {
@@ -871,39 +675,48 @@ export default function CustomersPage() {
           <button
             type="button"
             role="tab"
-            aria-selected={viewMode === 'highest-due'}
-            onClick={() => setViewMode('highest-due')}
+            aria-selected={viewMode === 'highest-cash-due'}
+            onClick={() => setViewMode('highest-cash-due')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs sm:text-sm font-semibold border transition-all cursor-pointer ${
-              viewMode === 'highest-due'
+              viewMode === 'highest-cash-due'
                 ? 'bg-orange-500 text-white border-orange-500 shadow-sm shadow-orange-200/70'
                 : 'bg-white text-zinc-700 border-zinc-200 hover:border-orange-300 hover:bg-orange-50/70 hover:text-orange-700'
             }`}
           >
             <ArrowDownWideNarrow className="w-3.5 h-3.5 shrink-0" />
-            <span>Highest Due First</span>
+            <span>Highest Cash Due</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                viewMode === 'highest-cash-due'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-orange-50 text-orange-700 border border-orange-200/70'
+              }`}
+            >
+              {customersWithCashDueCount}
+            </span>
           </button>
 
           <button
             type="button"
             role="tab"
-            aria-selected={viewMode === 'all-dues-items'}
-            onClick={() => setViewMode('all-dues-items')}
+            aria-selected={viewMode === 'reorder-dues'}
+            onClick={() => setViewMode('reorder-dues')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs sm:text-sm font-semibold border transition-all cursor-pointer ${
-              viewMode === 'all-dues-items'
+              viewMode === 'reorder-dues'
                 ? 'bg-orange-500 text-white border-orange-500 shadow-sm shadow-orange-200/70'
                 : 'bg-white text-zinc-700 border-zinc-200 hover:border-orange-300 hover:bg-orange-50/70 hover:text-orange-700'
             }`}
           >
-            <Receipt className="w-3.5 h-3.5 shrink-0" />
-            <span>All Dues &amp; Every Due Item</span>
+            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+            <span>Reorder Dues</span>
             <span
               className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
-                viewMode === 'all-dues-items'
+                viewMode === 'reorder-dues'
                   ? 'bg-white/20 text-white'
-                  : 'bg-orange-50 text-orange-700 border border-orange-200/70'
+                  : 'bg-rose-50 text-rose-700 border border-rose-200/70'
               }`}
             >
-              {customersWithDueCount}
+              {customersWithReorderDueCount}
             </span>
           </button>
         </div>
@@ -920,30 +733,32 @@ export default function CustomersPage() {
       <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-6">
         {filteredCustomers.length === 0 ? (
           <div className="col-span-full py-12 text-center text-zinc-500 bg-white border border-zinc-200 rounded-2xl">
-            {viewMode === 'all-dues-items'
-              ? customersWithDueCount === 0
-                ? 'No customers currently have an outstanding due.'
-                : 'No customers with dues match your search.'
-              : 'No customers found.'}
+            {viewMode === 'highest-cash-due'
+              ? customersWithCashDueCount === 0
+                ? 'No customers currently have a pending cash balance.'
+                : 'No customers with cash due match your search.'
+              : viewMode === 'reorder-dues'
+                ? customersWithReorderDueCount === 0
+                  ? 'No customers currently have products due or overdue for reorder.'
+                  : 'No customers with reorder dues match your search.'
+                : 'No customers found.'}
           </div>
         ) : (
           filteredCustomers.map((customer) => {
-            const custSales = sales?.filter((s) => s.customerId === customer.id) || [];
+            const custSales = salesByCustomerId.get(customer.id) || [];
             const custPayments = (payments || []).filter((p) => p.entityType === 'customer' && p.entityId === customer.id);
-            const repurchaseSummary = calculateRepurchasePredictions(custSales, productCatalogMap, customer.id);
+            const repurchaseSummary =
+              repurchaseSummaryByCustomerId.get(customer.id) ??
+              calculateRepurchasePredictions(custSales, productCatalogMap, customer.id);
             const realTotalSales = custSales.reduce((sum, s) => sum + (s.totalAmount || 0), 0);
             const upfrontCollected = custSales.reduce((sum, s) => sum + (s.paidAmount || 0), 0);
             const manualCollected = custPayments
               .filter((p) => p.direction === 'payment_received')
               .reduce((sum, p) => sum + (p.amount || 0), 0);
-            const actualDueVal = customer.balance || 0;
-            const isDueFilteredMode = viewMode === 'highest-due' || viewMode === 'all-dues-items';
-            const dueVal = isDueFilteredMode
-              ? (effectiveDueByCustomerId.get(customer.id) ?? actualDueVal)
-              : actualDueVal;
+            const dueVal = customer.balance || 0;
 
             const totalSalesVal = realTotalSales;
-            const collectedVal = Math.max(upfrontCollected + manualCollected, Math.max(0, totalSalesVal - actualDueVal));
+            const collectedVal = Math.max(upfrontCollected + manualCollected, Math.max(0, totalSalesVal - dueVal));
 
             // Find all dispenser records assigned to this customer in Dispensers inventory
             const custDispensers = dispenserRecords.filter((d) => {
@@ -1025,15 +840,6 @@ export default function CustomersPage() {
             const formatStat = (amount: number) =>
               formatStatCurrency(amount, currentOrg?.settings.currency);
 
-            const customerDueBills =
-              viewMode === 'all-dues-items' ? (dueBillsByCustomerId.get(customer.id) || []) : [];
-            const totalDueItemCount = customerDueBills.reduce((sum, bill) => sum + bill.items.length, 0);
-            const totalDueQty = customerDueBills.reduce(
-              (sum, bill) => sum + bill.items.reduce((itemSum, item) => itemSum + item.quantity, 0),
-              0
-            );
-            const totalBillsDueAmount = customerDueBills.reduce((sum, bill) => sum + bill.dueAmount, 0);
-
             return (
               <div
                 key={customer.id}
@@ -1062,21 +868,23 @@ export default function CustomersPage() {
                         <p className="text-sm text-zinc-400 font-medium mt-0.5 truncate">
                           {customer.shopName || 'No Shop Name'}
                         </p>
-                        {repurchaseSummary.overdueCount > 0 ? (
-                          <div className="mt-1">
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200/80 px-2 py-0.5 rounded-full">
-                              <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-                              <span>{repurchaseSummary.overdueCount} Reorder{repurchaseSummary.overdueCount === 1 ? '' : 's'} Overdue</span>
-                            </span>
-                          </div>
-                        ) : repurchaseSummary.dueTodayCount > 0 ? (
-                          <div className="mt-1">
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                              <span>{repurchaseSummary.dueTodayCount} Reorder Due Today</span>
-                            </span>
-                          </div>
-                        ) : null}
+                        {viewMode !== 'highest-cash-due' && (
+                          repurchaseSummary.overdueCount > 0 ? (
+                            <div className="mt-1">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200/80 px-2 py-0.5 rounded-full">
+                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                <span>{repurchaseSummary.overdueCount} Reorder{repurchaseSummary.overdueCount === 1 ? '' : 's'} Overdue</span>
+                              </span>
+                            </div>
+                          ) : repurchaseSummary.dueTodayCount > 0 ? (
+                            <div className="mt-1">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full">
+                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                                <span>{repurchaseSummary.dueTodayCount} Reorder Due Today</span>
+                              </span>
+                            </div>
+                          ) : null
+                        )}
                       </div>
                     </div>
 
@@ -1134,7 +942,8 @@ export default function CustomersPage() {
                   </div>
 
                   {/* Next Reorder Prediction Section */}
-                  {repurchaseSummary.predictions.length === 0 ? (
+                  {viewMode !== 'highest-cash-due' && (
+                    repurchaseSummary.predictions.length === 0 ? (
                     <div className="rounded-2xl border border-zinc-100 bg-zinc-50/70 px-3 py-2 text-xs flex items-center justify-between">
                       <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-[10px] text-zinc-400">
                         <RotateCcw className="w-3 h-3 text-zinc-400" />
@@ -1251,7 +1060,7 @@ export default function CustomersPage() {
                         </div>
                       )}
                     </div>
-                  )}
+                  ))}
 
                   {/* Balance Bar */}
                   <div className={`flex items-center justify-between px-3.5 py-2 rounded-2xl border ${
@@ -1264,134 +1073,6 @@ export default function CustomersPage() {
                       {formatStatCurrency(dueVal, currentOrg?.settings.currency)}
                     </span>
                   </div>
-
-                  {/* All Dues & Every Due Item Section */}
-                  {viewMode === 'all-dues-items' && (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-3 sm:p-3.5 space-y-2.5 cursor-default"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <Receipt className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                          <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
-                            Due Bills &amp; Every Due Item
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
-                          <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-700">
-                            {customerDueBills.length} {customerDueBills.length === 1 ? 'Bill' : 'Bills'}
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-700">
-                            {totalDueItemCount} {totalDueItemCount === 1 ? 'Item' : 'Items'} · Qty {totalDueQty}
-                          </span>
-                        </div>
-                      </div>
-
-                      {customerDueBills.length === 0 ? (
-                        <div className="rounded-xl border border-emerald-100 bg-white px-3 py-2.5 text-xs text-zinc-600">
-                          No unpaid or partially paid sale bills found. Outstanding balance of{' '}
-                          <span className="font-bold text-rose-600">
-                            {formatCurrency(dueVal, currentOrg?.settings.currency)}
-                          </span>{' '}
-                          is from manual balance adjustments.
-                        </div>
-                      ) : (
-                        <>
-                          {Math.abs(totalBillsDueAmount - dueVal) > 0.5 && (
-                            <div className="rounded-xl border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-1">
-                              <span>Bills Due Total: <strong>{formatCurrency(totalBillsDueAmount, currentOrg?.settings.currency)}</strong></span>
-                              <span>Net Balance: <strong>{formatCurrency(dueVal, currentOrg?.settings.currency)}</strong></span>
-                            </div>
-                          )}
-
-                          <div className="space-y-2.5">
-                            {customerDueBills.map((bill) => (
-                              <div
-                                key={bill.id}
-                                className="rounded-xl border border-emerald-200/80 bg-white overflow-hidden shadow-2xs"
-                              >
-                                {/* Bill Header */}
-                                <div className="bg-emerald-50/70 px-3 py-2 border-b border-emerald-100 flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                                    <Link
-                                      to={`/sales/${bill.id}/invoice`}
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="inline-flex items-center gap-1 text-xs font-bold font-mono text-emerald-800 hover:text-emerald-950 hover:underline"
-                                      title="Open invoice"
-                                    >
-                                      <span>{bill.billNumber}</span>
-                                      <ExternalLink className="w-3 h-3 shrink-0" />
-                                    </Link>
-                                    <span className="text-[11px] text-zinc-500 font-medium">
-                                      {format(new Date(bill.timestamp), 'dd MMM yyyy')}
-                                    </span>
-                                    <span
-                                      className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                                        bill.status === 'partial'
-                                          ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                          : 'bg-rose-50 text-rose-700 border-rose-200'
-                                      }`}
-                                    >
-                                      {bill.status === 'partial' ? 'Partial' : 'Unpaid'}
-                                    </span>
-                                  </div>
-
-                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
-                                    <span className="text-zinc-500">
-                                      Total: <strong className="text-zinc-800 font-mono">{formatCurrency(bill.totalAmount, currentOrg?.settings.currency)}</strong>
-                                    </span>
-                                    {bill.paidAmount > 0 && (
-                                      <span className="text-emerald-700">
-                                        Paid: <strong className="font-mono">{formatCurrency(bill.paidAmount, currentOrg?.settings.currency)}</strong>
-                                      </span>
-                                    )}
-                                    <span className="text-rose-600 font-bold">
-                                      Due: <span className="font-mono">{formatCurrency(bill.dueAmount, currentOrg?.settings.currency)}</span>
-                                    </span>
-                                  </div>
-                                </div>
-
-                                {/* Every Item in this Due Bill (untruncated) */}
-                                {bill.items.length === 0 ? (
-                                  <div className="px-3 py-2 text-xs text-zinc-400">
-                                    No line items recorded on this bill.
-                                  </div>
-                                ) : (
-                                  <div className="divide-y divide-zinc-100">
-                                    {bill.items.map((item, idx) => (
-                                      <div
-                                        key={`${bill.id}-${item.itemId}-${idx}`}
-                                        className="px-3 py-2 flex items-start justify-between gap-2.5"
-                                      >
-                                        <div className="min-w-0 flex-1">
-                                          <p className="text-xs font-semibold text-zinc-900 break-words leading-snug">
-                                            {item.itemName}
-                                          </p>
-                                          <p className="text-[11px] text-zinc-500 mt-0.5">
-                                            Rate: {formatCurrency(item.unitPrice, currentOrg?.settings.currency)}
-                                            {item.unit ? ` / ${item.unit}` : ''}
-                                          </p>
-                                        </div>
-                                        <div className="shrink-0 text-right flex flex-col items-end gap-0.5">
-                                          <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200/70 text-[11px] font-bold text-emerald-800">
-                                            Qty: {item.quantity}{item.unit ? ` ${item.unit}` : ''}
-                                          </span>
-                                          <span className="text-xs font-bold font-mono text-zinc-800">
-                                            {formatCurrency(item.subtotal, currentOrg?.settings.currency)}
-                                          </span>
-                                        </div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )}
                 </div>
 
                 {/* Dispensers row */}

@@ -1,8 +1,11 @@
-import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { supabase } from '../supabaseClient';
 import { useTenancy } from '../contexts';
 import { subscribeToDataChanges, notifyDataChanged } from '../services/dbUtils';
+import { expenseService } from '../services/expenseService';
+import { inventoryService } from '../services/inventoryService';
 import { saleService } from '../services/saleService';
+import { reconcileInventoryState } from '../utils/stockReconciliation';
 import {
   cacheKnownCustomerNames,
   clearDeletedCustomerCaches,
@@ -11,6 +14,7 @@ import {
   sortCustomersNewestFirst,
 } from '../utils/customers';
 import {
+  CustomerReturn,
   Item,
   InventoryLocation,
   ItemCategory,
@@ -21,6 +25,7 @@ import {
   Customer,
   Supplier,
   PaymentRecord,
+  StockSummary,
 } from '../types';
 
 export { notifyDataChanged };
@@ -32,6 +37,8 @@ interface RealtimeDataContextType {
   transactions: InventoryTransaction[];
   sales: Sale[];
   purchases: Purchase[];
+  customerReturns: CustomerReturn[];
+  stockSummaries: StockSummary[];
   expenses: ExpenseEntry[];
   customers: Customer[];
   suppliers: Supplier[];
@@ -50,14 +57,46 @@ interface RealtimeDataContextType {
 
 const RealtimeDataContext = createContext<RealtimeDataContextType | undefined>(undefined);
 
+async function fetchAllOrgTable<T>(
+  table: string,
+  orgId: string,
+  orderBy?: { column: string; ascending?: boolean }
+): Promise<T[]> {
+  const pageSize = 1000;
+  const rows: T[] = [];
+  let offset = 0;
+  const pattern = escapeLikePattern(orgId);
+
+  while (true) {
+    let query = supabase.from(table).select('*').ilike('orgId', pattern);
+    if (orderBy) {
+      query = query.order(orderBy.column, { ascending: orderBy.ascending ?? true });
+    }
+    query = query.order('id', { ascending: true }).range(offset, offset + pageSize - 1);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const batch = (data || []) as T[];
+    if (batch.length === 0) break;
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += batch.length;
+  }
+
+  return rows;
+}
+
 export function RealtimeDataProvider({ children }: { children: React.ReactNode }) {
   const { currentOrg } = useTenancy();
-  const [items, setItems] = useState<Item[]>([]);
+  const [rawItems, setRawItems] = useState<Item[]>([]);
   const [locations, setLocations] = useState<InventoryLocation[]>([]);
   const [categories, setCategories] = useState<ItemCategory[]>([]);
   const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
+  const [customerReturns, setCustomerReturns] = useState<CustomerReturn[]>([]);
+  const [stockSummaries, setStockSummaries] = useState<StockSummary[]>([]);
   const [expenses, setExpenses] = useState<ExpenseEntry[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
@@ -66,15 +105,13 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
   const activeOrgIdRef = useRef<string | null>(null);
   const customersFetchSeqRef = useRef(0);
   const salesFetchSeqRef = useRef(0);
+  const reconcileInFlightRef = useRef<string | null>(null);
+  const lastReconcileAttemptRef = useRef<Record<string, number>>({});
 
   const fetchItems = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('items')
-        .select('*')
-        .ilike('orgId', escapeLikePattern(orgId))
-        .order('name');
-      if (!error && data) setItems(data as Item[]);
+      const data = await fetchAllOrgTable<Item>('items', orgId, { column: 'name', ascending: true });
+      if (activeOrgIdRef.current === orgId) setRawItems(data);
     } catch (e) {
       console.error('Error fetching items:', e);
     }
@@ -82,12 +119,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const fetchLocations = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('locations')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('name');
-      if (!error && data) setLocations(data as InventoryLocation[]);
+      const data = await fetchAllOrgTable<InventoryLocation>('locations', orgId, { column: 'name', ascending: true });
+      if (activeOrgIdRef.current === orgId) setLocations(data);
     } catch (e) {
       console.error('Error fetching locations:', e);
     }
@@ -95,12 +128,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const fetchCategories = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('categories')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('name');
-      if (!error && data) setCategories(data as ItemCategory[]);
+      const data = await fetchAllOrgTable<ItemCategory>('categories', orgId, { column: 'name', ascending: true });
+      if (activeOrgIdRef.current === orgId) setCategories(data);
     } catch (e) {
       console.error('Error fetching categories:', e);
     }
@@ -108,12 +137,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const fetchTransactions = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('transactions')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('timestamp', { ascending: false });
-      if (!error && data) setTransactions(data as InventoryTransaction[]);
+      const data = await fetchAllOrgTable<InventoryTransaction>('transactions', orgId, { column: 'timestamp', ascending: false });
+      if (activeOrgIdRef.current === orgId) setTransactions(data);
     } catch (e) {
       console.error('Error fetching transactions:', e);
     }
@@ -136,25 +161,35 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const fetchPurchases = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('purchases')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('timestamp', { ascending: false });
-      if (!error && data) setPurchases(data as Purchase[]);
+      const data = await fetchAllOrgTable<Purchase>('purchases', orgId, { column: 'timestamp', ascending: false });
+      if (activeOrgIdRef.current === orgId) setPurchases(data);
     } catch (e) {
       console.error('Error fetching purchases:', e);
     }
   }, []);
 
+  const fetchCustomerReturns = useCallback(async (orgId: string) => {
+    try {
+      const data = await fetchAllOrgTable<CustomerReturn>('customer_returns', orgId, { column: 'timestamp', ascending: false });
+      if (activeOrgIdRef.current === orgId) setCustomerReturns(data);
+    } catch (e) {
+      console.error('Error fetching customer returns:', e);
+    }
+  }, []);
+
+  const fetchStockSummaries = useCallback(async (orgId: string) => {
+    try {
+      const data = await fetchAllOrgTable<StockSummary>('stock_summaries', orgId);
+      if (activeOrgIdRef.current === orgId) setStockSummaries(data);
+    } catch (e) {
+      console.error('Error fetching stock summaries:', e);
+    }
+  }, []);
+
   const fetchExpenses = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('expense_entries')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('entryDate', { ascending: false });
-      if (!error && data) setExpenses(data as ExpenseEntry[]);
+      const data = await expenseService.getEntries(orgId);
+      if (activeOrgIdRef.current === orgId) setExpenses(data);
     } catch (e) {
       console.error('Error fetching expenses:', e);
     }
@@ -185,12 +220,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const fetchSuppliers = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('suppliers')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('name');
-      if (!error && data) setSuppliers(data as Supplier[]);
+      const data = await fetchAllOrgTable<Supplier>('suppliers', orgId, { column: 'name', ascending: true });
+      if (activeOrgIdRef.current === orgId) setSuppliers(data);
     } catch (e) {
       console.error('Error fetching suppliers:', e);
     }
@@ -198,12 +229,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const fetchPayments = useCallback(async (orgId: string) => {
     try {
-      const { data, error } = await supabase
-        .from('payments')
-        .select('*')
-        .eq('orgId', orgId)
-        .order('timestamp', { ascending: false });
-      if (!error && data) setPayments(data as PaymentRecord[]);
+      const data = await fetchAllOrgTable<PaymentRecord>('payments', orgId, { column: 'timestamp', ascending: false });
+      if (activeOrgIdRef.current === orgId) setPayments(data);
     } catch (e) {
       console.error('Error fetching payments:', e);
     }
@@ -218,6 +245,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
         fetchTransactions(orgId),
         fetchSales(orgId),
         fetchPurchases(orgId),
+        fetchCustomerReturns(orgId),
+        fetchStockSummaries(orgId),
         fetchExpenses(orgId),
         fetchCustomers(orgId),
         fetchSuppliers(orgId),
@@ -233,6 +262,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
     fetchTransactions,
     fetchSales,
     fetchPurchases,
+    fetchCustomerReturns,
+    fetchStockSummaries,
     fetchExpenses,
     fetchCustomers,
     fetchSuppliers,
@@ -241,15 +272,77 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
 
   const currentOrgId = currentOrg?.id ?? null;
 
+  // Dynamically derive real-time stock for every item and location from the cumulative ledger
+  const reconciledStock = useMemo(
+    () =>
+      reconcileInventoryState({
+        items: rawItems,
+        purchases,
+        sales,
+        customerReturns,
+        transactions,
+        stockSummaries,
+        locations,
+      }),
+    [rawItems, purchases, sales, customerReturns, transactions, stockSummaries, locations]
+  );
+
+  // Self-heal stale persisted `items.currentStock` / `stock_summaries.quantity` in Supabase when drift is detected
+  useEffect(() => {
+    if (loading || !currentOrgId || rawItems.length === 0) return;
+    if (
+      reconciledStock.mismatchedItemIds.length === 0 &&
+      reconciledStock.mismatchedSummaryKeys.length === 0
+    ) {
+      return;
+    }
+
+    const signature = `${currentOrgId}:${reconciledStock.mismatchedItemIds.join(',')}:${reconciledStock.mismatchedSummaryKeys.join(',')}`;
+    const lastAttempt = lastReconcileAttemptRef.current[signature] || 0;
+    if (reconcileInFlightRef.current === signature || Date.now() - lastAttempt < 30000) {
+      return;
+    }
+
+    reconcileInFlightRef.current = signature;
+    lastReconcileAttemptRef.current[signature] = Date.now();
+
+    inventoryService
+      .reconcileOrgStock(currentOrgId)
+      .then(() => {
+        if (activeOrgIdRef.current === currentOrgId) {
+          fetchItems(currentOrgId);
+          fetchStockSummaries(currentOrgId);
+        }
+      })
+      .catch((err) => {
+        console.warn('Non-fatal background stock reconciliation error:', err);
+      })
+      .finally(() => {
+        if (reconcileInFlightRef.current === signature) {
+          reconcileInFlightRef.current = null;
+        }
+      });
+  }, [
+    loading,
+    currentOrgId,
+    rawItems.length,
+    reconciledStock.mismatchedItemIds,
+    reconciledStock.mismatchedSummaryKeys,
+    fetchItems,
+    fetchStockSummaries,
+  ]);
+
   useEffect(() => {
     if (!currentOrgId) {
       activeOrgIdRef.current = null;
-      setItems([]);
+      setRawItems([]);
       setLocations([]);
       setCategories([]);
       setTransactions([]);
       setSales([]);
       setPurchases([]);
+      setCustomerReturns([]);
+      setStockSummaries([]);
       setExpenses([]);
       setCustomers([]);
       setSuppliers([]);
@@ -281,6 +374,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           break;
         case 'transactions':
           fetchTransactions(orgId);
+          fetchStockSummaries(orgId);
           break;
         case 'sales':
           if (event.action === 'delete' && event.recordId) {
@@ -292,6 +386,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           fetchCustomers(orgId);
           fetchTransactions(orgId);
           fetchItems(orgId);
+          fetchStockSummaries(orgId);
           fetchPayments(orgId);
           break;
         case 'purchases':
@@ -299,6 +394,15 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           fetchSuppliers(orgId);
           fetchTransactions(orgId);
           fetchItems(orgId);
+          fetchStockSummaries(orgId);
+          fetchPayments(orgId);
+          break;
+        case 'customer_returns':
+          fetchCustomerReturns(orgId);
+          fetchTransactions(orgId);
+          fetchItems(orgId);
+          fetchStockSummaries(orgId);
+          fetchCustomers(orgId);
           fetchPayments(orgId);
           break;
         case 'expense_entries':
@@ -323,6 +427,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           break;
         case 'stock_summaries':
           fetchItems(orgId);
+          fetchStockSummaries(orgId);
           fetchTransactions(orgId);
           break;
         default:
@@ -388,7 +493,10 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           if (isMatchingOrg(p)) fetchCategories(orgId);
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, (p) => {
-          if (isMatchingOrg(p)) fetchTransactions(orgId);
+          if (isMatchingOrg(p)) {
+            fetchTransactions(orgId);
+            fetchStockSummaries(orgId);
+          }
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, (p) => {
           if (!isMatchingOrg(p)) return;
@@ -411,6 +519,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
           fetchCustomers(orgId);
           fetchTransactions(orgId);
           fetchItems(orgId);
+          fetchStockSummaries(orgId);
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'purchases' }, (p) => {
           if (isMatchingOrg(p)) {
@@ -418,6 +527,16 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
             fetchSuppliers(orgId);
             fetchTransactions(orgId);
             fetchItems(orgId);
+            fetchStockSummaries(orgId);
+          }
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'customer_returns' }, (p) => {
+          if (isMatchingOrg(p)) {
+            fetchCustomerReturns(orgId);
+            fetchTransactions(orgId);
+            fetchItems(orgId);
+            fetchStockSummaries(orgId);
+            fetchCustomers(orgId);
           }
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'expense_entries' }, (p) => {
@@ -465,6 +584,7 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
         .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_summaries' }, (p) => {
           if (isMatchingOrg(p)) {
             fetchItems(orgId);
+            fetchStockSummaries(orgId);
             fetchTransactions(orgId);
           }
         })
@@ -512,6 +632,8 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
     fetchTransactions,
     fetchSales,
     fetchPurchases,
+    fetchCustomerReturns,
+    fetchStockSummaries,
     fetchExpenses,
     fetchCustomers,
     fetchSuppliers,
@@ -521,12 +643,14 @@ export function RealtimeDataProvider({ children }: { children: React.ReactNode }
   return (
     <RealtimeDataContext.Provider
       value={{
-        items,
+        items: reconciledStock.items,
         locations,
         categories,
         transactions,
         sales,
         purchases,
+        customerReturns,
+        stockSummaries: reconciledStock.stockSummaries,
         expenses,
         customers,
         suppliers,
@@ -555,4 +679,3 @@ export function useRealtimeData() {
   }
   return context;
 }
-

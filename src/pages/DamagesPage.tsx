@@ -53,7 +53,7 @@ export default function DamagesPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentOrg || !user || !selectedItem || !selectedLocation || quantity <= 0) return;
+    if (!currentOrg || !user || !selectedItem || !selectedLocation || typeof quantity !== 'number' || quantity <= 0) return;
 
     setLoading(true);
     try {

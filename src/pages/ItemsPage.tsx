@@ -572,7 +572,7 @@ export default function ItemsPage() {
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
             {filteredItems.map((item) => {
-              const isOutOfStock = item.currentStock === 0;
+              const isOutOfStock = item.currentStock <= 0;
               const isLowStock = !isOutOfStock && item.currentStock <= item.reorderThreshold;
               const stockStatus = isOutOfStock
                 ? { label: 'Out of Stock', cls: 'bg-red-100 text-red-700' }

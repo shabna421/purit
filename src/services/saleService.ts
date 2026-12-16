@@ -22,6 +22,7 @@ import {
 } from '../utils/customers';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
 import { orgService } from './orgService';
+import { inventoryService } from './inventoryService';
 import {
   getSaleHistoryTimestampMs,
   isSaleMatchingCustomer,
@@ -141,10 +142,19 @@ export const saleService = {
   },
 
   async createSale(orgId: string, saleData: Omit<Sale, 'id' | 'timestamp' | 'taxAmount'>): Promise<Sale> {
-    // 1. Fetch customer and org
-    const [customerRes, orgRes] = await Promise.all([
+    const normalizedLines = normalizeSaleLines(saleData.items || []);
+    if (normalizedLines.length === 0) {
+      throw new Error('Add at least one item to the sale');
+    }
+    if (!saleData.locationId) {
+      throw new Error('Location is required');
+    }
+
+    // 1. Fetch customer, org, and reconciled inventory snapshot BEFORE any DB writes
+    const [customerRes, orgRes, snapshot] = await Promise.all([
       supabase.from('customers').select('*').eq('id', saleData.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle(),
       supabase.from('organizations').select('*').eq('id', orgId).maybeSingle(),
+      inventoryService.getReconciledInventorySnapshot(orgId),
     ]);
 
     if (customerRes.error || !customerRes.data) throw new Error('Customer not found');
@@ -152,6 +162,31 @@ export const saleService = {
 
     const customer = customerRes.data;
     const orgData = orgRes.data;
+
+    // 2. Validate every item and aggregate quantities per itemId BEFORE writing anything
+    const itemsById = new Map(snapshot.items.map((entry) => [entry.id, entry]));
+    const requestedQtyByItem = new Map<string, number>();
+
+    for (const line of normalizedLines) {
+      const item = itemsById.get(line.itemId);
+      if (!item || item.isDeleted) {
+        throw new Error(`Item ${line.itemId} not found`);
+      }
+      if (!isValidQuantityForUnit(line.quantity, item.unit)) {
+        throw new Error(
+          `Quantity for ${item.name || line.itemId} must be a valid ${item.unit || 'item'} amount`
+        );
+      }
+      requestedQtyByItem.set(line.itemId, (requestedQtyByItem.get(line.itemId) || 0) + line.quantity);
+    }
+
+    for (const [itemId, totalQty] of requestedQtyByItem.entries()) {
+      const item = itemsById.get(itemId)!;
+      const currentLocStock = snapshot.stockByItemLocation.get(itemId)?.get(saleData.locationId) ?? 0;
+      if (totalQty > currentLocStock) {
+        throw new Error(`Insufficient stock for ${item.name || itemId} at the selected location`);
+      }
+    }
 
     const isGstBill = saleData.isGstBill || false;
     const saleSubtotal = roundCurrencyAmount(saleData.totalAmount);
@@ -166,46 +201,18 @@ export const saleService = {
     const currentBalance = customer.balance || 0;
     const outstandingAmount = roundCurrencyAmount(Math.max(finalTotal - normalizedPaidAmount, 0));
 
-    // 2. Fetch line items and their stock summaries
-    const lineDetails = await Promise.all(
-      saleData.items.map(async (line) => {
-        const [itemRes, summaryRes] = await Promise.all([
-          supabase.from('items').select('*').eq('id', line.itemId).eq('orgId', orgId).maybeSingle(),
-          supabase
-            .from('stock_summaries')
-            .select('*')
-            .eq('id', `${line.itemId}_${saleData.locationId}`)
-            .maybeSingle(),
-        ]);
-
-        if (itemRes.error || !itemRes.data) {
-          throw new Error(`Item ${line.itemId} not found`);
-        }
-
-        const item = itemRes.data;
-        const currentStock = item.currentStock || 0;
-        const currentLocStock = summaryRes.data?.quantity || 0;
-
-        return {
-          line,
-          item,
-          summaryId: `${line.itemId}_${saleData.locationId}`,
-          currentStock,
-          currentLocStock,
-        };
-      })
-    );
-
     // 3. Create Sale record
     const saleId = generateId();
+    const saleTimestamp = Date.now();
     const sale: Sale = {
       ...saleData,
+      items: normalizedLines,
       id: saleId,
       previousDueAmount: Math.max(currentBalance, 0),
       taxAmount,
       totalAmount: finalTotal,
       paidAmount: normalizedPaidAmount,
-      timestamp: Date.now(),
+      timestamp: saleTimestamp,
       isGstBill,
       gstAmount: isGstBill ? taxAmount : 0,
       taxRate: isGstBill ? settingsTaxRate : 0,
@@ -248,7 +255,7 @@ export const saleService = {
         balanceAfter: nextBalance,
         paymentMethod: saleData.paymentType === 'cash' ? 'cash' : 'bank',
         referenceId: sale.id,
-        timestamp: Date.now(),
+        timestamp: saleTimestamp,
         userId: saleData.userId,
         notes: saleData.notes || 'Product sale',
       };
@@ -272,53 +279,35 @@ export const saleService = {
       });
     }
 
-    // 6. Update Stock for each item & create inventory transactions
-    for (const { line, item, summaryId, currentStock, currentLocStock } of lineDetails) {
-      if (!isValidQuantityForUnit(line.quantity, item.unit)) {
-        throw new Error(
-          `Quantity for ${item.name || line.itemId} must be a valid ${item.unit || 'item'} amount`
-        );
-      }
-      if (line.quantity > currentLocStock) {
-        throw new Error(`Insufficient stock for ${item.name || line.itemId} at the selected location`);
-      }
+    // 6. Insert SALE_OUT inventory transactions and reconcile item/location stock from ledger
+    const txRows: InventoryTransaction[] = normalizedLines.map((line) => ({
+      id: generateId(),
+      orgId,
+      itemId: line.itemId,
+      type: 'SALE_OUT',
+      sourceLocationId: saleData.locationId,
+      quantity: line.quantity,
+      unitSellPrice: line.unitPrice,
+      referenceId: sale.id,
+      userId: saleData.userId,
+      timestamp: saleTimestamp,
+      status: 'completed',
+    }));
 
-      // Update total item stock
-      await supabase
-        .from('items')
-        .update({ currentStock: currentStock - line.quantity })
-        .eq('id', line.itemId)
-        .eq('orgId', orgId);
-
-      // Update location stock
-      await supabase.from('stock_summaries').upsert({
-        id: summaryId,
-        orgId,
-        itemId: line.itemId,
-        locationId: saleData.locationId,
-        quantity: currentLocStock - line.quantity,
-      });
-
-      // Insert inventory transaction
-      const invTrans: InventoryTransaction = {
-        id: generateId(),
-        orgId,
-        itemId: line.itemId,
-        type: 'SALE_OUT',
-        sourceLocationId: saleData.locationId,
-        quantity: line.quantity,
-        unitSellPrice: line.unitPrice,
-        referenceId: sale.id,
-        userId: saleData.userId,
-        timestamp: Date.now(),
-        status: 'completed',
-      };
-      await supabase.from('transactions').insert(invTrans);
+    const { error: txError } = await supabase.from('transactions').insert(txRows);
+    if (txError) {
+      console.error('Error inserting sale inventory transactions:', txError);
+      throw new Error(txError.message);
     }
+
+    await inventoryService.reconcileOrgStock(orgId, {
+      itemIds: Array.from(requestedQtyByItem.keys()),
+    });
 
     notifyDataChanged('sales', orgId, 'insert', sale.id);
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
+    notifyDataChanged('stock_summaries', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'insert');
     notifyDataChanged('payments', orgId, 'insert');
 
@@ -554,16 +543,30 @@ export const saleService = {
 
       const { data: customerSales } = await supabase
         .from('sales')
-        .select('id')
+        .select('id, items')
         .eq('customerId', customerId)
         .ilike('orgId', orgPattern);
 
       const saleIds = (customerSales || []).map((s: { id: string }) => s.id).filter(Boolean);
+      const affectedItemIds = Array.from(
+        new Set(
+          (customerSales || []).flatMap((s: { items?: Array<{ itemId?: string }> }) =>
+            (s.items || []).map((line) => line?.itemId).filter(Boolean) as string[]
+          )
+        )
+      );
       if (saleIds.length > 0) {
         await supabase.from('cash_ledger').delete().in('saleId', saleIds).ilike('orgId', orgPattern);
         await supabase.from('transactions').delete().in('referenceId', saleIds).ilike('orgId', orgPattern);
         await supabase.from('payments').delete().in('referenceId', saleIds).ilike('orgId', orgPattern);
         await supabase.from('sales').delete().in('id', saleIds).ilike('orgId', orgPattern);
+        if (affectedItemIds.length > 0) {
+          await inventoryService.reconcileOrgStock(targetOrgId, { itemIds: affectedItemIds });
+        }
+        notifyDataChanged('sales', orgId, 'delete');
+        notifyDataChanged('items', orgId, 'update');
+        notifyDataChanged('stock_summaries', orgId, 'update');
+        notifyDataChanged('transactions', orgId, 'delete');
       }
 
       const retryRes = await supabase
@@ -669,89 +672,88 @@ export const saleService = {
       reason: string;
     }
   ): Promise<CustomerReturn> {
-    const eligibility = await this.getCustomerReturnEligibility(orgId, data.customerId);
+    if (!data.locationId) {
+      throw new Error('Return location is required');
+    }
+    const validLines = (data.items || []).filter((line) => line.itemId && Number(line.quantity) > 0);
+    if (validLines.length === 0) {
+      throw new Error('Add at least one item to return');
+    }
 
-    data.items.forEach((line) => {
-      const remaining = eligibility[line.itemId]?.remaining || 0;
-      if (line.quantity > remaining) {
+    const [eligibility, snapshot, custRes] = await Promise.all([
+      this.getCustomerReturnEligibility(orgId, data.customerId),
+      inventoryService.getReconciledInventorySnapshot(orgId),
+      supabase
+        .from('customers')
+        .select('*')
+        .eq('id', data.customerId)
+        .ilike('orgId', escapeLikePattern(orgId))
+        .maybeSingle(),
+    ]);
+
+    if (custRes.error || !custRes.data) {
+      throw new Error('Customer not found');
+    }
+    const customer = custRes.data;
+
+    const itemsById = new Map(snapshot.items.map((entry) => [entry.id, entry]));
+    const returnQtyByItem = new Map<string, number>();
+    for (const line of validLines) {
+      if (!itemsById.has(line.itemId)) {
+        throw new Error(`Item ${line.itemId} not found`);
+      }
+      returnQtyByItem.set(line.itemId, (returnQtyByItem.get(line.itemId) || 0) + Number(line.quantity));
+    }
+
+    for (const [itemId, qty] of returnQtyByItem.entries()) {
+      const remaining = eligibility[itemId]?.remaining || 0;
+      if (qty > remaining) {
         throw new Error('Return quantity cannot exceed the quantity purchased by this customer');
       }
-    });
-
-    const { data: customer, error: custErr } = await supabase
-      .from('customers')
-      .select('*')
-      .eq('id', data.customerId)
-      .ilike('orgId', escapeLikePattern(orgId))
-      .maybeSingle();
-
-    if (custErr || !customer) {
-      throw new Error('Customer not found');
     }
 
     const returnId = generateId();
+    const returnTimestamp = Date.now();
     const returnRecord: CustomerReturn = {
       id: returnId,
       orgId,
       customerId: data.customerId,
       locationId: data.locationId,
-      items: data.items,
-      totalAmount: data.items.reduce((sum, line) => sum + line.subtotal, 0),
+      items: validLines,
+      totalAmount: validLines.reduce((sum, line) => sum + line.subtotal, 0),
       reason: data.reason,
-      timestamp: Date.now(),
+      timestamp: returnTimestamp,
       userId,
     };
 
-    // Update item and location stocks
-    for (const line of data.items) {
-      const { data: item } = await supabase
-        .from('items')
-        .select('*')
-        .eq('id', line.itemId)
-        .eq('orgId', orgId)
-        .maybeSingle();
+    const { error: returnInsertErr } = await supabase
+      .from('customer_returns')
+      .insert(returnRecord);
 
-      if (!item) throw new Error(`Item ${line.itemId} not found`);
+    if (returnInsertErr) {
+      console.error('Error inserting customer return:', returnInsertErr);
+      throw new Error(returnInsertErr.message);
+    }
 
-      const summaryId = `${line.itemId}_${data.locationId}`;
-      const { data: summary } = await supabase
-        .from('stock_summaries')
-        .select('*')
-        .eq('id', summaryId)
-        .maybeSingle();
+    const txRows: InventoryTransaction[] = validLines.map((line) => ({
+      id: generateId(),
+      orgId,
+      itemId: line.itemId,
+      type: 'CUSTOMER_RETURN',
+      destinationLocationId: data.locationId,
+      quantity: line.quantity,
+      unitSellPrice: line.unitPrice,
+      referenceId: returnRecord.id,
+      userId,
+      timestamp: returnTimestamp,
+      notes: `Customer Return: ${data.reason}`,
+      status: 'completed',
+    }));
 
-      const currentStock = item.currentStock || 0;
-      const currentLocStock = summary?.quantity || 0;
-
-      await supabase
-        .from('items')
-        .update({ currentStock: currentStock + line.quantity })
-        .eq('id', line.itemId)
-        .eq('orgId', orgId);
-
-      await supabase.from('stock_summaries').upsert({
-        id: summaryId,
-        orgId,
-        itemId: line.itemId,
-        locationId: data.locationId,
-        quantity: currentLocStock + line.quantity,
-      });
-
-      const invTrans: InventoryTransaction = {
-        id: generateId(),
-        orgId,
-        itemId: line.itemId,
-        type: 'CUSTOMER_RETURN',
-        destinationLocationId: data.locationId,
-        quantity: line.quantity,
-        unitSellPrice: line.unitPrice,
-        referenceId: returnRecord.id,
-        userId,
-        timestamp: Date.now(),
-        notes: `Customer Return: ${data.reason}`,
-        status: 'completed',
-      };
-      await supabase.from('transactions').insert(invTrans);
+    const { error: txErr } = await supabase.from('transactions').insert(txRows);
+    if (txErr) {
+      console.error('Error inserting customer return transactions:', txErr);
+      throw new Error(txErr.message);
     }
 
     const nextBalance = Math.max((customer.balance || 0) - returnRecord.totalAmount, 0);
@@ -774,25 +776,22 @@ export const saleService = {
         balanceAfter: nextBalance,
         paymentMethod: 'cash',
         referenceId: returnRecord.id,
-        timestamp: Date.now(),
+        timestamp: returnTimestamp,
         userId,
         notes: data.reason || 'Customer return refund',
       };
       await supabase.from('payments').insert(paymentRecord);
     }
 
-    const { error: returnInsertErr } = await supabase
-      .from('customer_returns')
-      .insert(returnRecord);
+    await inventoryService.reconcileOrgStock(orgId, {
+      itemIds: Array.from(returnQtyByItem.keys()),
+    });
 
-    if (returnInsertErr) {
-      console.error('Error inserting customer return:', returnInsertErr);
-      throw new Error(returnInsertErr.message);
-    }
-
+    notifyDataChanged('customer_returns', orgId, 'insert', returnRecord.id);
     notifyDataChanged('sales', orgId, 'update');
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
+    notifyDataChanged('stock_summaries', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'insert');
     notifyDataChanged('payments', orgId, 'insert');
 
@@ -912,10 +911,11 @@ export const saleService = {
 
     const previousOutstanding = Math.max(sale.totalAmount - sale.paidAmount, 0);
 
-    const [customerRes, nextCustomerRes, orgRes] = await Promise.all([
+    const [customerRes, nextCustomerRes, orgRes, snapshot] = await Promise.all([
       supabase.from('customers').select('*').eq('id', sale.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle(),
       supabase.from('customers').select('*').eq('id', data.customerId).ilike('orgId', escapeLikePattern(orgId)).maybeSingle(),
       supabase.from('organizations').select('*').eq('id', orgId).maybeSingle(),
+      inventoryService.getReconciledInventorySnapshot(orgId),
     ]);
 
     if (!customerRes.data) throw new Error('Existing customer not found');
@@ -950,14 +950,20 @@ export const saleService = {
     const nextCashAmount = getCashAmountForSale(data.paymentType, finalTotal, nextPaidAmount);
     const cashDelta = roundCurrencyAmount(nextCashAmount - previousCashAmount);
 
-    // Compute stock differences
+    // Compute stock differences and validate ALL items/locations BEFORE any DB write
     const itemIds = new Set<string>();
-    sale.items.forEach((line: any) => itemIds.add(line.itemId));
+    const wasCancelled = String(sale.status || '').trim().toLowerCase() === 'cancelled';
+    if (!wasCancelled) {
+      (sale.items || []).forEach((line: any) => {
+        if (line?.itemId) itemIds.add(line.itemId);
+      });
+    }
     items.forEach((line) => itemIds.add(line.itemId));
 
     const stockDeltaByKey = new Map<string, { itemId: string; locationId: string; delta: number }>();
     const stockDeltaByItem = new Map<string, number>();
     const applyLineDelta = (itemId: string, locationId: string, delta: number) => {
+      if (!itemId || !locationId) return;
       const key = `${itemId}_${locationId}`;
       const existing = stockDeltaByKey.get(key);
       stockDeltaByKey.set(key, {
@@ -968,18 +974,17 @@ export const saleService = {
       stockDeltaByItem.set(itemId, (stockDeltaByItem.get(itemId) || 0) + delta);
     };
 
-    sale.items.forEach((line: any) => applyLineDelta(line.itemId, sale.locationId, line.quantity));
+    if (!wasCancelled) {
+      (sale.items || []).forEach((line: any) =>
+        applyLineDelta(line.itemId, sale.locationId, Number(line.quantity) || 0)
+      );
+    }
     items.forEach((line) => applyLineDelta(line.itemId, data.locationId, -line.quantity));
 
-    // Update items stock
-    for (const itemId of Array.from(itemIds)) {
-      const { data: item } = await supabase
-        .from('items')
-        .select('*')
-        .eq('id', itemId)
-        .eq('orgId', orgId)
-        .maybeSingle();
+    const snapshotItemsById = new Map(snapshot.items.map((entry) => [entry.id, entry]));
 
+    for (const itemId of Array.from(itemIds)) {
+      const item = snapshotItemsById.get(itemId);
       if (!item) throw new Error(`Item ${itemId} not found`);
 
       const lineToValidate = items.find((line) => line.itemId === itemId);
@@ -989,36 +994,21 @@ export const saleService = {
         );
       }
 
-      const nextStock = (item.currentStock || 0) + (stockDeltaByItem.get(itemId) || 0);
-      if (nextStock < 0) {
-        throw new Error(`Insufficient total stock for item ${itemId}`);
+      const itemDelta = stockDeltaByItem.get(itemId) || 0;
+      const nextStock = (snapshot.stockByItem.get(itemId) ?? 0) + itemDelta;
+      if (itemDelta < 0 && nextStock < 0) {
+        throw new Error(`Insufficient total stock for item ${item.name || itemId}`);
       }
-      await supabase
-        .from('items')
-        .update({ currentStock: nextStock })
-        .eq('id', itemId)
-        .eq('orgId', orgId);
     }
 
-    // Update stock summaries
-    for (const [key, value] of Array.from(stockDeltaByKey.entries())) {
-      const { data: summary } = await supabase
-        .from('stock_summaries')
-        .select('*')
-        .eq('id', key)
-        .maybeSingle();
-
-      const nextQuantity = (summary?.quantity || 0) + value.delta;
-      if (nextQuantity < 0) {
-        throw new Error('Insufficient stock at the selected location');
+    for (const value of Array.from(stockDeltaByKey.values())) {
+      if (value.delta < 0) {
+        const currentLocQty =
+          snapshot.stockByItemLocation.get(value.itemId)?.get(value.locationId) ?? 0;
+        if (currentLocQty + value.delta < 0) {
+          throw new Error('Insufficient stock at the selected location');
+        }
       }
-      await supabase.from('stock_summaries').upsert({
-        id: key,
-        orgId,
-        itemId: value.itemId,
-        locationId: value.locationId,
-        quantity: nextQuantity,
-      });
     }
 
     // Customer balances
@@ -1052,7 +1042,7 @@ export const saleService = {
     }
 
     // Update sale
-    await supabase
+    const { error: saleUpdateError } = await supabase
       .from('sales')
       .update({
         customerId: data.customerId,
@@ -1076,6 +1066,11 @@ export const saleService = {
       .eq('id', saleId)
       .eq('orgId', orgId);
 
+    if (saleUpdateError) {
+      console.error('Error updating sale:', saleUpdateError);
+      throw new Error(saleUpdateError.message);
+    }
+
     // Delete previous SALE_OUT transactions for this sale
     await supabase
       .from('transactions')
@@ -1085,22 +1080,29 @@ export const saleService = {
       .eq('orgId', orgId);
 
     // Insert new transactions
-    for (const line of items) {
-      const invTrans: InventoryTransaction = {
-        id: generateId(),
-        orgId,
-        itemId: line.itemId,
-        type: 'SALE_OUT',
-        sourceLocationId: data.locationId,
-        quantity: line.quantity,
-        unitSellPrice: line.unitPrice,
-        referenceId: saleId,
-        userId: sale.userId,
-        timestamp: nextTimestamp,
-        status: 'completed',
-      };
-      await supabase.from('transactions').insert(invTrans);
+    const updatedTxRows: InventoryTransaction[] = items.map((line) => ({
+      id: generateId(),
+      orgId,
+      itemId: line.itemId,
+      type: 'SALE_OUT',
+      sourceLocationId: data.locationId,
+      quantity: line.quantity,
+      unitSellPrice: line.unitPrice,
+      referenceId: saleId,
+      userId: sale.userId,
+      timestamp: nextTimestamp,
+      status: 'completed',
+    }));
+    const { error: txInsertErr } = await supabase.from('transactions').insert(updatedTxRows);
+    if (txInsertErr) {
+      console.error('Error inserting updated sale transactions:', txInsertErr);
+      throw new Error(txInsertErr.message);
     }
+
+    // Reconcile item currentStock and stock_summaries from ledger
+    await inventoryService.reconcileOrgStock(orgId, {
+      itemIds: Array.from(itemIds),
+    });
 
     // Delete previous payments for this sale
     await supabase
@@ -1151,6 +1153,7 @@ export const saleService = {
     notifyDataChanged('sales', orgId, 'update', saleId);
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
+    notifyDataChanged('stock_summaries', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'update');
     notifyDataChanged('payments', orgId, 'update');
   },
@@ -1166,6 +1169,7 @@ export const saleService = {
     if (saleErr || !sale) throw new Error('Sale not found');
 
     const outstandingAmount = Math.max(sale.totalAmount - sale.paidAmount, 0);
+    const wasCancelled = String(sale.status || '').trim().toLowerCase() === 'cancelled';
 
     const { data: customer } = await supabase
       .from('customers')
@@ -1174,45 +1178,31 @@ export const saleService = {
       .ilike('orgId', escapeLikePattern(orgId))
       .maybeSingle();
 
-    const quantityByItem: Record<string, number> = {};
-    for (const line of ((sale.items || []) as Array<{ itemId: string; quantity: number }>)) {
-      quantityByItem[line.itemId] = (quantityByItem[line.itemId] || 0) + line.quantity;
+    // Delete the sale first with returning confirmation so concurrent deletes cannot double-revert balances
+    const { data: deletedSaleRows, error: deleteSaleErr } = await supabase
+      .from('sales')
+      .delete()
+      .eq('id', saleId)
+      .eq('orgId', orgId)
+      .select('id');
+
+    if (deleteSaleErr) {
+      console.error('Error deleting sale:', deleteSaleErr);
+      throw new Error(deleteSaleErr.message);
+    }
+    if (!deletedSaleRows || deletedSaleRows.length === 0) {
+      return;
     }
 
-    for (const [itemId, qty] of Object.entries(quantityByItem)) {
-      const { data: item } = await supabase
-        .from('items')
-        .select('*')
-        .eq('id', itemId)
-        .eq('orgId', orgId)
-        .maybeSingle();
+    // Delete linked transactions, payments, and cash_ledger records
+    await Promise.all([
+      supabase.from('transactions').delete().eq('referenceId', saleId).eq('orgId', orgId),
+      supabase.from('payments').delete().eq('referenceId', saleId).eq('orgId', orgId),
+      supabase.from('cash_ledger').delete().eq('saleId', saleId).eq('orgId', orgId),
+    ]);
 
-      if (item) {
-        await supabase
-          .from('items')
-          .update({ currentStock: (item.currentStock || 0) + qty })
-          .eq('id', itemId)
-          .eq('orgId', orgId);
-      }
-
-      const summaryId = `${itemId}_${sale.locationId}`;
-      const { data: summary } = await supabase
-        .from('stock_summaries')
-        .select('*')
-        .eq('id', summaryId)
-        .maybeSingle();
-
-      await supabase.from('stock_summaries').upsert({
-        id: summaryId,
-        orgId,
-        itemId,
-        locationId: sale.locationId,
-        quantity: (summary?.quantity || 0) + qty,
-      });
-    }
-
-    // Revert customer balance if customer still exists
-    if (customer) {
+    // Revert customer balance if customer still exists and sale was not cancelled
+    if (customer && !wasCancelled && outstandingAmount > 0) {
       await supabase
         .from('customers')
         .update({
@@ -1222,14 +1212,21 @@ export const saleService = {
         .ilike('orgId', escapeLikePattern(orgId));
     }
 
-    // Delete sale, transactions, payments
-    await supabase.from('sales').delete().eq('id', saleId).eq('orgId', orgId);
-    await supabase.from('transactions').delete().eq('referenceId', saleId).eq('orgId', orgId);
-    await supabase.from('payments').delete().eq('referenceId', saleId).eq('orgId', orgId);
+    const affectedItemIds = Array.from(
+      new Set(
+        ((sale.items || []) as Array<{ itemId?: string }>)
+          .map((line) => line?.itemId)
+          .filter(Boolean) as string[]
+      )
+    );
+    if (affectedItemIds.length > 0) {
+      await inventoryService.reconcileOrgStock(orgId, { itemIds: affectedItemIds });
+    }
 
     notifyDataChanged('sales', orgId, 'delete', saleId);
     notifyDataChanged('customers', orgId, 'update');
     notifyDataChanged('items', orgId, 'update');
+    notifyDataChanged('stock_summaries', orgId, 'update');
     notifyDataChanged('transactions', orgId, 'delete');
     notifyDataChanged('payments', orgId, 'delete');
   },

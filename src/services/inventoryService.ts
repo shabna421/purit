@@ -1,13 +1,18 @@
 import { supabase } from '../supabaseClient';
 import {
+  CustomerReturn,
   InventoryTransaction,
   TransactionType,
   Item,
+  Purchase,
+  Sale,
   StockSummary,
   InventoryLocation,
   ItemCategory,
 } from '../types';
 import { generateId, stripUndefined, notifyDataChanged } from './dbUtils';
+import { escapeLikePattern } from '../utils/customers';
+import { reconcileInventoryState, ReconciledStockResult } from '../utils/stockReconciliation';
 
 function buildBarcodeValue(itemId: string) {
   const prefix = itemId.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'ITEM';
@@ -15,10 +20,181 @@ function buildBarcodeValue(itemId: string) {
   return `PRD-${prefix}-${rand}`;
 }
 
+async function fetchAllOrgRows<T>(
+  table: string,
+  orgId: string,
+  orderBy?: { column: string; ascending?: boolean }
+): Promise<T[]> {
+  const pageSize = 1000;
+  const rows: T[] = [];
+  let offset = 0;
+  const pattern = escapeLikePattern(orgId);
+
+  while (true) {
+    let query = supabase
+      .from(table)
+      .select('*')
+      .ilike('orgId', pattern);
+
+    if (orderBy) {
+      query = query.order(orderBy.column, { ascending: orderBy.ascending ?? true });
+    }
+    query = query.order('id', { ascending: true }).range(offset, offset + pageSize - 1);
+
+    const { data, error } = await query;
+    if (error) {
+      console.error(`Error fetching ${table}:`, error);
+      throw new Error(error.message);
+    }
+
+    const batch = (data || []) as T[];
+    if (batch.length === 0) break;
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += batch.length;
+  }
+
+  return rows;
+}
+
+export interface ReconciledInventorySnapshot extends ReconciledStockResult {
+  rawItems: Item[];
+  locations: InventoryLocation[];
+  purchases: Purchase[];
+  sales: Sale[];
+  customerReturns: CustomerReturn[];
+  transactions: InventoryTransaction[];
+}
+
+const pendingSnapshots = new Map<string, Promise<ReconciledInventorySnapshot>>();
+
 export const inventoryService = {
   /**
+   * Fetches the full inventory ledger for an organization and derives exact,
+   * real-time stock totals per item and per location.
+   */
+  async getReconciledInventorySnapshot(orgId: string): Promise<ReconciledInventorySnapshot> {
+    const cacheKey = orgId.toLowerCase();
+    const existingPending = pendingSnapshots.get(cacheKey);
+    if (existingPending) {
+      return existingPending;
+    }
+
+    const promise = (async () => {
+      const [
+        rawItems,
+        locations,
+        purchases,
+        sales,
+        customerReturns,
+        transactions,
+        stockSummaries,
+      ] = await Promise.all([
+        fetchAllOrgRows<Item>('items', orgId, { column: 'name', ascending: true }),
+        fetchAllOrgRows<InventoryLocation>('locations', orgId, { column: 'name', ascending: true }),
+        fetchAllOrgRows<Purchase>('purchases', orgId, { column: 'timestamp', ascending: false }),
+        fetchAllOrgRows<Sale>('sales', orgId, { column: 'timestamp', ascending: false }),
+        fetchAllOrgRows<CustomerReturn>('customer_returns', orgId, { column: 'timestamp', ascending: false }),
+        fetchAllOrgRows<InventoryTransaction>('transactions', orgId, { column: 'timestamp', ascending: false }),
+        fetchAllOrgRows<StockSummary>('stock_summaries', orgId),
+      ]);
+
+      const reconciled = reconcileInventoryState({
+        items: rawItems,
+        purchases,
+        sales,
+        customerReturns,
+        transactions,
+        stockSummaries,
+        locations,
+      });
+
+      return {
+        ...reconciled,
+        rawItems,
+        locations,
+        purchases,
+        sales,
+        customerReturns,
+        transactions,
+      };
+    })();
+
+    pendingSnapshots.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      pendingSnapshots.delete(cacheKey);
+    }
+  },
+
+  /**
+   * Reconciles `items.currentStock` and `stock_summaries.quantity` in Supabase
+   * against the derived real-time balance from purchases, sales, returns, and transactions.
+   */
+  async reconcileOrgStock(
+    orgId: string,
+    options?: { itemIds?: string[]; emitEvents?: boolean }
+  ): Promise<ReconciledInventorySnapshot> {
+    const snapshot = await this.getReconciledInventorySnapshot(orgId);
+    const targetItemSet = options?.itemIds?.length ? new Set(options.itemIds) : null;
+
+    const itemIdsToUpdate = snapshot.mismatchedItemIds.filter(
+      (id) => !targetItemSet || targetItemSet.has(id)
+    );
+
+    if (itemIdsToUpdate.length > 0) {
+      await Promise.all(
+        itemIdsToUpdate.map(async (itemId) => {
+          const nextStock = snapshot.stockByItem.get(itemId) ?? 0;
+          const { error } = await supabase
+            .from('items')
+            .update({ currentStock: nextStock })
+            .eq('id', itemId)
+            .ilike('orgId', escapeLikePattern(orgId));
+
+          if (error) {
+            console.error(`Error reconciling item ${itemId} stock:`, error);
+            throw new Error(error.message);
+          }
+        })
+      );
+    }
+
+    const mismatchedKeySet = new Set(snapshot.mismatchedSummaryKeys);
+    const summariesToUpsert = snapshot.stockSummaries.filter((summary) => {
+      if (!mismatchedKeySet.has(summary.id)) return false;
+      if (targetItemSet && !targetItemSet.has(summary.itemId)) return false;
+      return true;
+    });
+
+    if (summariesToUpsert.length > 0) {
+      const payload = summariesToUpsert.map((summary) => ({
+        id: summary.id,
+        orgId: summary.orgId || orgId,
+        itemId: summary.itemId,
+        locationId: summary.locationId,
+        quantity: summary.quantity,
+      }));
+
+      const { error } = await supabase.from('stock_summaries').upsert(payload);
+      if (error) {
+        console.error('Error reconciling stock_summaries:', error);
+        throw new Error(error.message);
+      }
+    }
+
+    if (options?.emitEvents && (itemIdsToUpdate.length > 0 || summariesToUpsert.length > 0)) {
+      notifyDataChanged('items', orgId, 'recalculate');
+      notifyDataChanged('stock_summaries', orgId, 'recalculate');
+    }
+
+    return snapshot;
+  },
+
+  /**
    * Core Transaction Engine
-   * Handles all stock movements and ensures item currentStock and location-wise stock are updated.
+   * Handles all stock movements and ensures item currentStock and location-wise stock are reconciled.
    */
   async createTransaction(
     orgId: string,
@@ -42,15 +218,10 @@ export const inventoryService = {
       throw new Error('Quantity must be greater than zero');
     }
 
-    // 1. Fetch item
-    const { data: itemData, error: itemError } = await supabase
-      .from('items')
-      .select('*')
-      .eq('id', params.itemId)
-      .eq('orgId', orgId)
-      .maybeSingle();
-
-    if (itemError || !itemData) {
+    // 1. Fetch reconciled snapshot so validation uses real-time stock
+    const snapshot = await this.getReconciledInventorySnapshot(orgId);
+    const itemData = snapshot.items.find((entry) => entry.id === params.itemId);
+    if (!itemData) {
       throw new Error('Item not found');
     }
 
@@ -103,16 +274,10 @@ export const inventoryService = {
       }
     }
 
-    // Check location stock if taking from a source location
-    if (sourceDelta < 0 && params.sourceLocationId) {
-      const sourceSummaryId = `${params.itemId}_${params.sourceLocationId}`;
-      const { data: sourceSummary } = await supabase
-        .from('stock_summaries')
-        .select('*')
-        .eq('id', sourceSummaryId)
-        .maybeSingle();
-
-      const sourceStock = sourceSummary?.quantity || 0;
+    // Check location stock if taking from a source location (unless adjustment out)
+    if (sourceDelta < 0 && params.sourceLocationId && params.type !== 'ADJUSTMENT_OUT') {
+      const sourceStock =
+        snapshot.stockByItemLocation.get(params.itemId)?.get(params.sourceLocationId) ?? 0;
       if (sourceStock < params.quantity) {
         throw new Error(`Insufficient stock at the selected source location. Available: ${sourceStock}`);
       }
@@ -146,57 +311,8 @@ export const inventoryService = {
       throw new Error(transInsertError.message);
     }
 
-    // Update item stock
-    if (stockChange !== 0) {
-      const nextStock = (itemData.currentStock || 0) + stockChange;
-      const { error: updateItemError } = await supabase
-        .from('items')
-        .update({ currentStock: nextStock })
-        .eq('id', params.itemId)
-        .eq('orgId', orgId);
-
-      if (updateItemError) {
-        console.error('Error updating item stock:', updateItemError);
-        throw new Error(updateItemError.message);
-      }
-    }
-
-    // Update location-wise stock summaries
-    if (params.sourceLocationId && sourceDelta !== 0) {
-      const sourceSummaryId = `${params.itemId}_${params.sourceLocationId}`;
-      const { data: sourceSummary } = await supabase
-        .from('stock_summaries')
-        .select('*')
-        .eq('id', sourceSummaryId)
-        .maybeSingle();
-
-      const nextQuantity = (sourceSummary?.quantity || 0) + sourceDelta;
-      await supabase.from('stock_summaries').upsert({
-        id: sourceSummaryId,
-        orgId,
-        itemId: params.itemId,
-        locationId: params.sourceLocationId,
-        quantity: nextQuantity,
-      });
-    }
-
-    if (params.destinationLocationId && destinationDelta !== 0) {
-      const destSummaryId = `${params.itemId}_${params.destinationLocationId}`;
-      const { data: destSummary } = await supabase
-        .from('stock_summaries')
-        .select('*')
-        .eq('id', destSummaryId)
-        .maybeSingle();
-
-      const nextQuantity = (destSummary?.quantity || 0) + destinationDelta;
-      await supabase.from('stock_summaries').upsert({
-        id: destSummaryId,
-        orgId,
-        itemId: params.itemId,
-        locationId: params.destinationLocationId,
-        quantity: nextQuantity,
-      });
-    }
+    // Reconcile persisted currentStock & stock_summaries for this item
+    await this.reconcileOrgStock(orgId, { itemIds: [params.itemId] });
 
     notifyDataChanged('transactions', orgId, 'insert');
     notifyDataChanged('items', orgId, 'update');
@@ -206,75 +322,52 @@ export const inventoryService = {
   },
 
   async getStockByLocation(orgId: string, locationId: string): Promise<StockSummary[]> {
-    const { data, error } = await supabase
-      .from('stock_summaries')
-      .select('*')
-      .eq('orgId', orgId)
-      .eq('locationId', locationId);
-
-    if (error) {
-      console.error('Error fetching stock by location:', error);
-      throw new Error(error.message);
-    }
-    return (data || []) as StockSummary[];
+    const snapshot = await this.getReconciledInventorySnapshot(orgId);
+    return snapshot.stockSummaries.filter((s) => s.locationId === locationId);
   },
 
   async getStockSummary(orgId: string, itemId: string, locationId: string): Promise<StockSummary | undefined> {
-    const { data, error } = await supabase
-      .from('stock_summaries')
-      .select('*')
-      .eq('orgId', orgId)
-      .eq('itemId', itemId)
-      .eq('locationId', locationId)
-      .maybeSingle();
-
-    if (error) {
-      console.error('Error fetching stock summary:', error);
-      throw new Error(error.message);
-    }
-    return (data || undefined) as StockSummary | undefined;
+    const snapshot = await this.getReconciledInventorySnapshot(orgId);
+    return snapshot.stockSummaries.find(
+      (s) => s.itemId === itemId && s.locationId === locationId
+    );
   },
 
-  async getTransactions(orgId: string, limitCount = 50): Promise<InventoryTransaction[]> {
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .eq('orgId', orgId)
-      .order('timestamp', { ascending: false })
-      .limit(limitCount);
+  async getTransactions(orgId: string, limitCount?: number): Promise<InventoryTransaction[]> {
+    if (typeof limitCount === 'number' && limitCount > 0) {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select('*')
+        .ilike('orgId', escapeLikePattern(orgId))
+        .order('timestamp', { ascending: false })
+        .limit(limitCount);
 
-    if (error) {
-      console.error('Error fetching transactions:', error);
-      throw new Error(error.message);
+      if (error) {
+        console.error('Error fetching transactions:', error);
+        throw new Error(error.message);
+      }
+      return (data || []) as InventoryTransaction[];
     }
-    return (data || []) as InventoryTransaction[];
+
+    return fetchAllOrgRows<InventoryTransaction>('transactions', orgId, {
+      column: 'timestamp',
+      ascending: false,
+    });
   },
 
   async getItems(orgId: string, options?: { includeDeleted?: boolean }): Promise<Item[]> {
-    let q = supabase
-      .from('items')
-      .select('*')
-      .eq('orgId', orgId)
-      .order('name');
-
-    if (!options?.includeDeleted) {
-      q = q.eq('isDeleted', false);
-    }
-
-    const { data, error } = await q;
-
-    if (error) {
-      console.error('Error fetching items:', error);
-      throw new Error(error.message);
-    }
-    return (data || []) as Item[];
+    const snapshot = await this.getReconciledInventorySnapshot(orgId);
+    const list = options?.includeDeleted
+      ? snapshot.items
+      : snapshot.items.filter((item) => !item.isDeleted);
+    return [...list].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   },
 
   async getLocations(orgId: string): Promise<InventoryLocation[]> {
     const { data, error } = await supabase
       .from('locations')
       .select('*')
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .order('name');
 
     if (error) {
@@ -288,7 +381,7 @@ export const inventoryService = {
     const { data, error } = await supabase
       .from('categories')
       .select('*')
-      .eq('orgId', orgId)
+      .ilike('orgId', escapeLikePattern(orgId))
       .order('name');
 
     if (error) {
@@ -301,7 +394,7 @@ export const inventoryService = {
   async createItem(
     orgId: string,
     item: Partial<Item>,
-    options?: { autoGenerateBarcode?: boolean }
+    options?: { autoGenerateBarcode?: boolean; userId?: string }
   ): Promise<Item> {
     const newId = generateId();
     let barcode = item.barcode;
@@ -340,12 +433,13 @@ export const inventoryService = {
       });
     }
 
+    const initialStock = Number(item.currentStock) || 0;
     const newItem = stripUndefined({
       ...item,
       id: newId,
       orgId,
       barcode,
-      currentStock: item.currentStock || 0,
+      currentStock: initialStock,
       createdAt: Date.now(),
       isActive: true,
       isDeleted: false,
@@ -360,6 +454,21 @@ export const inventoryService = {
       throw new Error(insertError.message);
     }
 
+    if (initialStock > 0) {
+      const locations = await this.getLocations(orgId);
+      const defaultLoc =
+        locations.find((loc) => loc.isDefault || loc.type === 'warehouse') || locations[0];
+      if (defaultLoc) {
+        await this.createTransaction(orgId, options?.userId || 'system', {
+          itemId: newId,
+          type: 'ADJUSTMENT_IN',
+          quantity: initialStock,
+          destinationLocationId: defaultLoc.id,
+          notes: `Opening stock for ${newItem.name}`,
+        });
+      }
+    }
+
     notifyDataChanged('items', orgId, 'insert');
 
     return {
@@ -370,6 +479,8 @@ export const inventoryService = {
 
   async updateItem(orgId: string, itemId: string, item: Partial<Item>): Promise<void> {
     const updates = stripUndefined(item);
+    // Prevent arbitrary manual overwrites of currentStock bypassing the ledger
+    delete updates.currentStock;
 
     // Fetch existing item
     const { data: existingItem, error: fetchError } = await supabase

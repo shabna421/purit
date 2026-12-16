@@ -323,6 +323,17 @@ export interface CashLedgerTransaction {
   description: string;
 }
 
+export type ExpenseCategory =
+  | 'Food'
+  | 'Transportation'
+  | 'Raw Material'
+  | 'Dispenser'
+  | 'Salary'
+  | 'Commission'
+  | 'Others';
+
+export type TransportationPerson = 'Sinan' | 'Rimshad' | 'Salman' | 'Fadil';
+
 export interface ExpenseEntry {
   id: string;
   orgId: string;
@@ -330,13 +341,14 @@ export interface ExpenseEntry {
   entryDate: number;
   name: string;
   type: 'expense' | 'investment';
-  category: 'Petrol' | 'Food' | 'Workshop' | 'Bank' | 'Bank to Sister';
-  note?: string;
-  attachmentName?: string;
-  attachmentDataUrl?: string;
+  category: ExpenseCategory | (string & {});
+  handledBy?: TransportationPerson | string | null;
+  note?: string | null;
+  attachmentName?: string | null;
+  attachmentDataUrl?: string | null;
   createdAt: number;
   userId: string;
-  userRole?: string;
+  userRole?: string | null;
 }
 
 export interface StockSummary {

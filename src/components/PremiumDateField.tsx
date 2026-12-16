@@ -20,6 +20,7 @@ type PremiumDateFieldProps = {
   mode?: 'date' | 'month';
   placeholder?: string;
   className?: string;
+  compact?: boolean;
 };
 
 const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -35,6 +36,7 @@ export function PremiumDateField({
   mode = 'date',
   placeholder,
   className = '',
+  compact = false,
 }: PremiumDateFieldProps) {
   const [open, setOpen] = React.useState(false);
   const wrapperRef = React.useRef<HTMLDivElement>(null);
@@ -97,7 +99,7 @@ export function PremiumDateField({
                   onChange(format(day, 'yyyy-MM-dd'));
                   setOpen(false);
                 }}
-                className={`relative h-11 rounded-2xl text-sm font-medium transition-all ${
+                className={`relative ${compact ? 'h-9 rounded-xl text-xs' : 'h-11 rounded-2xl text-sm'} font-medium transition-all ${
                   selected
                     ? 'bg-zinc-900 text-white shadow-lg shadow-zinc-300'
                     : isSameMonth(day, visibleMonth)
@@ -154,12 +156,16 @@ export function PremiumDateField({
       <button
         type="button"
         onClick={() => setOpen((current) => !current)}
-        className="flex w-full items-center justify-between gap-3 rounded-[1.35rem] border border-zinc-200 bg-zinc-50 px-4 py-4 text-left text-base font-semibold text-zinc-800 outline-none transition-all hover:border-orange-300 focus:border-orange-400 focus:ring-4 focus:ring-orange-100"
+        className={
+          compact
+            ? 'flex h-[48px] w-full items-center justify-between gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-3 text-left text-xs sm:px-3 sm:text-sm font-semibold text-zinc-800 outline-none transition-all hover:border-orange-300 focus:border-orange-400 focus:ring-2 focus:ring-orange-100'
+            : 'flex w-full items-center justify-between gap-3 rounded-[1.35rem] border border-zinc-200 bg-zinc-50 px-4 py-4 text-left text-base font-semibold text-zinc-800 outline-none transition-all hover:border-orange-300 focus:border-orange-400 focus:ring-4 focus:ring-orange-100'
+        }
       >
         <span className={`min-w-0 truncate ${value ? 'text-zinc-800' : 'text-zinc-400'}`}>{displayValue}</span>
-        <span className="flex items-center gap-2 text-zinc-400">
-          <Calendar className="h-5 w-5" />
-          <ChevronDown className={`h-4 w-4 transition-transform ${open ? 'rotate-180' : ''}`} />
+        <span className="flex shrink-0 items-center gap-1 text-zinc-400">
+          <Calendar className={compact ? 'h-3.5 w-3.5 sm:h-4 sm:w-4' : 'h-5 w-5'} />
+          <ChevronDown className={`${compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} transition-transform ${open ? 'rotate-180' : ''}`} />
         </span>
       </button>
 
@@ -169,7 +175,9 @@ export function PremiumDateField({
             initial={{ opacity: 0, y: 8, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.98 }}
-            className="absolute left-0 right-0 top-[calc(100%+0.5rem)] z-30 overflow-hidden rounded-[1.75rem] border border-zinc-200/80 bg-white/95 shadow-2xl shadow-zinc-200 backdrop-blur"
+            className={`absolute top-[calc(100%+0.5rem)] z-30 overflow-hidden rounded-[1.5rem] border border-zinc-200/80 bg-white/95 shadow-2xl shadow-zinc-200 backdrop-blur ${
+              compact ? 'right-0 w-[min(18.5rem,calc(100vw-2rem))]' : 'left-0 right-0'
+            }`}
           >
             <div className="bg-gradient-to-br from-orange-50 via-white to-emerald-50 p-4">
               <div className="mb-4 flex items-center justify-between">

@@ -15,7 +15,7 @@ import {
   Trash2,
   TrendingDown,
   TrendingUp,
-  X,
+  Upload,
 } from 'lucide-react';
 import {
   addMonths,
@@ -40,8 +40,13 @@ import { useNotifications } from '../notifications';
 import { ExpenseEntry, User } from '../types';
 import { formatCurrency } from '../utils/currency';
 import { downloadExcelWorkbook, downloadTablePdf, printHtml } from '../utils/reporting';
-import { PremiumDateField } from '../components/PremiumDateField';
 import { AppSelect } from '../components/AppSelect';
+import {
+  ExpenseEntryModal,
+  EXPENSE_CATEGORIES,
+  getHandledByChipStyle,
+} from '../components/ExpenseEntryModal';
+import { ExpenseCsvImportModal } from '../components/ExpenseCsvImportModal';
 import { expenseService } from '../services/expenseService';
 import { supabase } from '../supabaseClient';
 import SuperDeleteConfirmModal from '../components/SuperDeleteConfirmModal';
@@ -53,18 +58,7 @@ const getFallbackName = (email?: string, defaultFallback: string = 'Unknown Staf
   return username.charAt(0).toUpperCase() + username.slice(1);
 };
 
-const CATEGORIES: ExpenseEntry['category'][] = ['Petrol', 'Food', 'Workshop', 'Bank', 'Bank to Sister'];
-
-const emptyForm = {
-  amount: '',
-  entryDate: format(new Date(), 'yyyy-MM-dd'),
-  name: '',
-  type: 'expense' as ExpenseEntry['type'],
-  category: 'Petrol' as ExpenseEntry['category'],
-  note: '',
-  attachmentName: '',
-  attachmentDataUrl: '',
-};
+const CATEGORIES = EXPENSE_CATEGORIES;
 
 export default function ExpenseTrackerPage() {
   const { currentOrg, membership } = useTenancy();
@@ -73,12 +67,11 @@ export default function ExpenseTrackerPage() {
   const { expenses: entries, loading: realtimeLoading, refreshData } = useRealtimeData();
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedType, setSelectedType] = useState<'all' | ExpenseEntry['type']>('all');
   const [selectedCategory, setSelectedCategory] = useState<'all' | ExpenseEntry['category']>('all');
   const [selectedRange, setSelectedRange] = useState<{ start: string; end: string }>({ start: '', end: '' });
-  const [form, setForm] = useState(emptyForm);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<ExpenseEntry | null>(null);
   const [deletingEntryId, setDeletingEntryId] = useState<string | null>(null);
@@ -207,10 +200,20 @@ export default function ExpenseTrackerPage() {
     if (searchTerm.trim()) {
       const query = searchTerm.toLowerCase();
       nextEntries = nextEntries.filter((entry) =>
-        `${entry.name} ${entry.category} ${entry.type} ${entry.note || ''}`.toLowerCase().includes(query)
+        `${entry.name} ${entry.category} ${entry.handledBy || ''} ${entry.type} ${entry.note || ''}`.toLowerCase().includes(query)
       );
     }
-    return nextEntries.sort((a, b) => b.entryDate - a.entryDate);
+    return nextEntries.sort((a, b) => {
+      const dateDiff =
+        startOfDay(new Date(Number(b.entryDate) || 0)).getTime() -
+        startOfDay(new Date(Number(a.entryDate) || 0)).getTime();
+      if (dateDiff !== 0) return dateDiff;
+
+      const createdDiff = (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0);
+      if (createdDiff !== 0) return createdDiff;
+
+      return (Number(b.entryDate) || 0) - (Number(a.entryDate) || 0);
+    });
   }, [entries, searchTerm, selectedCategory, selectedRange.end, selectedRange.start, selectedType]);
 
   const summary = useMemo(() => {
@@ -237,108 +240,26 @@ export default function ExpenseTrackerPage() {
     };
   }, [entries, filteredEntries]);
 
-  const resetForm = () => {
-    setEditingEntry(null);
-    setForm(emptyForm);
-  };
-
   const openCreateModal = () => {
-    resetForm();
+    setEditingEntry(null);
     setIsModalOpen(true);
   };
 
   const openEditModal = (entry: ExpenseEntry) => {
     setEditingEntry(entry);
-    setForm({
-      amount: String(entry.amount),
-      entryDate: format(entry.entryDate, 'yyyy-MM-dd'),
-      name: entry.name,
-      type: entry.type,
-      category: entry.category,
-      note: entry.note || '',
-      attachmentName: entry.attachmentName || '',
-      attachmentDataUrl: entry.attachmentDataUrl || '',
-    });
     setIsModalOpen(true);
   };
 
-  const handleAttachmentChange = async (file?: File) => {
-    if (!file) {
-      setForm((prev) => ({ ...prev, attachmentName: '', attachmentDataUrl: '' }));
-      return;
-    }
-
-    if (file.size > 850000) {
-      notifyError('Attachment is too large. Please keep it under 850 KB.');
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      setForm((prev) => ({
-        ...prev,
-        attachmentName: file.name,
-        attachmentDataUrl: typeof reader.result === 'string' ? reader.result : '',
-      }));
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleSave = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!currentOrg || !user) return;
-
-    const amount = Number(form.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      notifyError('Enter a valid amount greater than zero.');
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const payload = {
-        amount,
-        entryDate: new Date(form.entryDate).getTime(),
-        name: form.name,
-        type: form.type,
-        category: form.category,
-        note: form.note || undefined,
-        attachmentName: form.attachmentName || undefined,
-        attachmentDataUrl: form.attachmentDataUrl || undefined,
-        userRole: user.uid === currentOrg.ownerId ? 'owner' : (membership?.role || 'employee'),
-      };
-
-      if (editingEntry) {
-        await expenseService.updateEntry(currentOrg.id, editingEntry.id, payload);
-      } else {
-        await expenseService.createEntry(currentOrg.id, user.uid, payload);
-        
-        // Cache current user profile if not cached
-        if (user && !userLookup[user.uid]) {
-          setUserLookup((prev) => ({
-            ...prev,
-            [user.uid]: {
-              displayName: user.displayName || getFallbackName(user.email || '', 'Owner'),
-              email: user.email || 'No Email',
-              role: user.uid === currentOrg.ownerId ? 'owner' : (membership?.role || 'owner'),
-            },
-          }));
-        }
-      }
-      setIsModalOpen(false);
-      resetForm();
-      await refreshData();
-      success(
-        editingEntry
-          ? `${form.type === 'expense' ? 'Expense' : 'Investment'} updated successfully.`
-          : `${form.type === 'expense' ? 'Expense' : 'Investment'} saved successfully.`
-      );
-    } catch (error) {
-      console.error(error);
-      notifyError(editingEntry ? 'Failed to update entry.' : 'Failed to save entry.');
-    } finally {
-      setSaving(false);
-    }
+  const handleCreatedEntry = () => {
+    if (!currentOrg || !user || userLookup[user.uid]) return;
+    setUserLookup((prev) => ({
+      ...prev,
+      [user.uid]: {
+        displayName: user.displayName || getFallbackName(user.email || '', 'Owner'),
+        email: user.email || 'No Email',
+        role: user.uid === currentOrg.ownerId ? 'owner' : (membership?.role || 'owner'),
+      },
+    }));
   };
 
   const handleDeleteEntry = async (entry: ExpenseEntry) => {
@@ -360,7 +281,9 @@ export default function ExpenseTrackerPage() {
   const exportRows = filteredEntries.map((entry) => [
     format(entry.entryDate, 'dd MMM yyyy'),
     entry.name,
-    entry.category,
+    entry.handledBy
+      ? `${entry.category} • ${entry.handledBy}`
+      : entry.category,
     entry.type,
     entry.amount,
     entry.note || '',
@@ -433,7 +356,7 @@ export default function ExpenseTrackerPage() {
           <tr>
             <td>${format(entry.entryDate, 'dd MMM yyyy')}</td>
             <td>${entry.name}</td>
-            <td>${entry.category}</td>
+            <td>${entry.handledBy ? `${entry.category} • ${entry.handledBy}` : entry.category}</td>
             <td>${entry.type}</td>
             <td>${formatCurrency(entry.amount, currentOrg.settings.currency)}</td>
             <td>${entry.note || '-'}</td>
@@ -476,27 +399,35 @@ export default function ExpenseTrackerPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-2xl font-bold text-zinc-900">Expense Tracker</h2>
-          <p className="text-sm text-zinc-500">A separate ledger for expenses and investments that stays independent from inventory, sales, and customer balances.</p>
+          <p className="hidden sm:block text-sm text-zinc-500">A separate ledger for expenses and investments that stays independent from inventory, sales, and customer balances.</p>
         </div>
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="w-full flex flex-nowrap items-center gap-2 sm:w-auto sm:shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsImportModalOpen(true)}
+            className="inline-flex h-10 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-zinc-200 bg-white px-3 py-2.5 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:border-orange-200 hover:bg-orange-50/70 hover:text-orange-700 sm:flex-initial sm:px-4"
+          >
+            <Upload className="h-4 w-4 shrink-0" />
+            Upload CSV
+          </button>
           <button
             type="button"
             onClick={openCreateModal}
-            className="inline-flex items-center gap-2 rounded-xl bg-orange-500 px-4 py-2 text-sm font-medium text-white shadow-lg shadow-orange-100 hover:bg-orange-600"
+            className="inline-flex h-10 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-orange-500 px-3 py-2.5 text-sm font-medium text-white shadow-lg shadow-orange-100 hover:bg-orange-600 sm:flex-initial sm:px-4"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             Add Expense
           </button>
-          <div ref={exportMenuRef} className="relative">
+          <div ref={exportMenuRef} className="relative shrink-0">
             <button
               type="button"
               onClick={() => setIsExportMenuOpen((current) => !current)}
-              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-200 bg-white text-zinc-700 shadow-sm transition-colors hover:bg-zinc-50"
+              className="inline-flex h-10 shrink-0 items-center justify-center rounded-xl border border-zinc-200 bg-white px-3 py-2.5 text-zinc-700 shadow-sm transition-colors hover:bg-zinc-50"
               aria-label="Open expense report actions"
             >
-              <MoreVertical className="h-5 w-5" />
+              <MoreVertical className="h-4 w-4" />
             </button>
 
             <AnimatePresence>
@@ -505,7 +436,7 @@ export default function ExpenseTrackerPage() {
                   initial={{ opacity: 0, scale: 0.96, y: -6 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.96, y: -6 }}
-                  className="absolute right-0 top-[calc(100%+0.5rem)] z-20 w-60 overflow-hidden rounded-2xl border border-zinc-200 bg-white p-2 shadow-2xl"
+                  className="absolute right-0 top-full mt-2 z-20 w-60 overflow-hidden rounded-2xl border border-zinc-200 bg-white p-2 shadow-2xl"
                 >
                   <button
                     type="button"
@@ -562,7 +493,7 @@ export default function ExpenseTrackerPage() {
             <input
               value={searchTerm}
               onChange={(event) => setSearchTerm(event.target.value)}
-              placeholder="Search by name, category, type, or remark..."
+              placeholder="Search by name, category, person, type, or remark..."
               className="w-full rounded-2xl border border-zinc-200 bg-zinc-50 py-2.5 pl-11 pr-4 text-sm text-zinc-800 outline-none transition-all placeholder:text-zinc-400 focus:border-orange-400 focus:ring-4 focus:ring-orange-100"
             />
           </div>
@@ -618,9 +549,8 @@ export default function ExpenseTrackerPage() {
       </div>
 
       <div className="rounded-2xl border border-zinc-200 bg-white shadow-sm">
-        <div className="border-b border-zinc-100 px-5 py-4">
+        <div className="border-b border-zinc-100 px-4 py-3 sm:px-5 sm:py-3.5">
           <h3 className="text-lg font-bold text-zinc-900">Transactions</h3>
-          <p className="text-sm text-zinc-500">Every expense and investment entry appears here instantly after saving.</p>
         </div>
 
         {filteredEntries.length === 0 ? (
@@ -628,76 +558,96 @@ export default function ExpenseTrackerPage() {
         ) : (
           <div className="divide-y divide-zinc-100">
             {filteredEntries.map((entry) => (
-              <div key={entry.id} className="p-5">
-                <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-base font-bold text-zinc-900">{entry.name}</p>
-                      <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${entry.type === 'expense' ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>
-                        {entry.type}
+              <div key={entry.id} className="space-y-1.5 px-4 py-3 sm:px-5 sm:py-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <p className="text-sm font-bold leading-tight text-zinc-900 sm:text-base">{entry.name || entry.category}</p>
+                    {entry.handledBy && (
+                      <span
+                        className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                          getHandledByChipStyle(entry.handledBy).badge
+                        }`}
+                      >
+                        {entry.handledBy}
                       </span>
-                      <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-zinc-600">
-                        {entry.category}
-                      </span>
-                    </div>
-                    <div className="mt-2 flex flex-wrap gap-4 text-sm text-zinc-500">
-                      <span>{format(entry.entryDate, 'dd MMM yyyy')}</span>
-                      {entry.note && <span>{entry.note}</span>}
-                      {entry.attachmentName && <span className="inline-flex items-center gap-1"><ImageIcon className="h-4 w-4" />{entry.attachmentName}</span>}
-                    </div>
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 bg-zinc-100/80 border border-zinc-200/50 rounded-full px-2.5 py-1 text-zinc-600 font-medium">
-                        <span className="h-1.5 w-1.5 rounded-full bg-orange-500 animate-pulse" />
-                        Added by <strong className="text-zinc-800 font-bold">{userLookup[entry.userId]?.displayName || 'Unknown Staff'}</strong>
-                        {(() => {
-                          const displayRole = entry.userId === currentOrg?.ownerId
-                            ? 'owner'
-                            : (entry.userRole || userLookup[entry.userId]?.role || 'employee');
-                          return (
-                            <span className={`ml-1.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
-                              displayRole === 'owner' ? 'bg-purple-100 text-purple-700' :
-                              displayRole === 'admin' ? 'bg-blue-100 text-blue-700' :
-                              displayRole === 'manager' ? 'bg-teal-100 text-teal-700' :
-                              displayRole === 'sales' ? 'bg-orange-100 text-orange-700' :
-                              'bg-zinc-200 text-zinc-700'
-                            }`}>
-                              {displayRole}
-                            </span>
-                          );
-                        })()}
-                      </span>
-                      <span className="text-zinc-300">•</span>
-                      <span className="text-zinc-500 font-mono">on {entry.createdAt ? format(entry.createdAt, 'dd MMM yyyy \'at\' h:mm a') : 'unknown time'}</span>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <p className={`text-lg font-bold ${entry.type === 'expense' ? 'text-red-600' : 'text-green-600'}`}>
-                      {formatCurrency(entry.amount, currentOrg?.settings.currency)}
-                    </p>
-                    {entry.attachmentDataUrl && (
-                      <a href={entry.attachmentDataUrl} download={entry.attachmentName || `entry-${entry.id}`} className="text-sm font-medium text-blue-600 hover:text-blue-700">
-                        Download attachment
-                      </a>
                     )}
-                    <div className="mt-3 flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(entry)}
-                        className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                  </div>
+                  <p className={`shrink-0 text-base font-bold tabular-nums sm:text-lg ${entry.type === 'expense' ? 'text-red-600' : 'text-green-600'}`}>
+                    {formatCurrency(entry.amount, currentOrg?.settings.currency)}
+                  </p>
+                </div>
+
+                <div className="text-xs text-zinc-500 sm:text-sm">
+                  <span>
+                    {format(entry.entryDate, 'dd MMM yyyy')}
+                    {entry.createdAt ? ` at ${format(entry.createdAt, 'h:mm a')}` : ''}
+                  </span>
+                </div>
+
+                {(entry.attachmentDataUrl || entry.attachmentName) && (
+                  <div className="text-xs text-zinc-500 sm:text-sm">
+                    {entry.attachmentDataUrl ? (
+                      <a
+                        href={entry.attachmentDataUrl}
+                        download={entry.attachmentName || `entry-${entry.id}`}
+                        className="inline-flex items-center gap-1 font-medium text-blue-600 hover:text-blue-700"
                       >
-                        <Pencil className="h-4 w-4" />
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteEntry(entry)}
-                        disabled={deletingEntryId === entry.id}
-                        className="inline-flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                        {deletingEntryId === entry.id ? 'Deleting...' : 'Delete'}
-                      </button>
-                    </div>
+                        <ImageIcon className="h-3.5 w-3.5" />
+                        {entry.attachmentName || 'Attachment'}
+                      </a>
+                    ) : (
+                      <span className="inline-flex items-center gap-1">
+                        <ImageIcon className="h-3.5 w-3.5" />
+                        {entry.attachmentName}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-zinc-200/50 bg-zinc-100/80 px-2.5 py-0.5 text-xs font-medium text-zinc-600">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500 animate-pulse" />
+                    <span className="truncate">
+                      Added by <strong className="font-bold text-zinc-800">{userLookup[entry.userId]?.displayName || 'Unknown Staff'}</strong>
+                    </span>
+                    {(() => {
+                      const displayRole = entry.userId === currentOrg?.ownerId
+                        ? 'owner'
+                        : (entry.userRole || userLookup[entry.userId]?.role || 'employee');
+                      return (
+                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
+                          displayRole === 'owner' ? 'bg-purple-100 text-purple-700' :
+                          displayRole === 'admin' ? 'bg-blue-100 text-blue-700' :
+                          displayRole === 'manager' ? 'bg-teal-100 text-teal-700' :
+                          displayRole === 'sales' ? 'bg-orange-100 text-orange-700' :
+                          'bg-zinc-200 text-zinc-700'
+                        }`}>
+                          {displayRole}
+                        </span>
+                      );
+                    })()}
+                  </span>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(entry)}
+                      title="Edit"
+                      aria-label="Edit"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200 bg-white text-zinc-500 transition-colors hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteEntry(entry)}
+                      disabled={deletingEntryId === entry.id}
+                      title="Delete"
+                      aria-label="Delete"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-200/80 bg-red-50/70 text-red-600 transition-colors hover:border-red-300 hover:bg-red-100 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
               </div>
@@ -706,214 +656,21 @@ export default function ExpenseTrackerPage() {
         )}
       </div>
 
-      <AnimatePresence>
-        {isModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-3 sm:items-center sm:p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => {
-                setIsModalOpen(false);
-                resetForm();
-              }}
-              className="absolute inset-0 bg-zinc-900/40 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 20 }}
-              className="relative my-3 flex w-full max-w-3xl flex-col overflow-hidden rounded-[2rem] bg-white shadow-2xl shadow-zinc-900/15 sm:my-6 max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-3rem)]"
-            >
-              <div className="shrink-0 border-b border-orange-100 bg-gradient-to-br from-orange-50 via-white to-emerald-50 px-5 py-5 sm:px-6">
-                <div className="flex items-start justify-between gap-4">
-                  <div className="min-w-0">
-                    <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-orange-200 bg-white/90 px-3 py-1 text-[11px] font-bold uppercase tracking-[0.2em] text-orange-600">
-                      {editingEntry ? <Pencil className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-                      {editingEntry ? 'Edit Ledger Entry' : 'New Ledger Entry'}
-                    </div>
-                    <h3 className="text-2xl font-bold tracking-tight text-zinc-900">
-                      {editingEntry ? 'Update Expense / Investment' : 'Add Expense / Investment'}
-                    </h3>
-                    <p className="mt-2 max-w-xl text-sm leading-6 text-zinc-500">
-                      {editingEntry
-                        ? 'Adjust amount, category, note, or attachment without leaving the tracker.'
-                        : 'A clean, separate financial entry that stays independent from inventory, sales, and customer balances.'}
-                    </p>
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      <div className="rounded-2xl border border-white/80 bg-white/90 px-3 py-2 shadow-sm">
-                        <p className="text-[10px] font-mono uppercase tracking-[0.2em] text-zinc-400">Default Date</p>
-                        <p className="mt-1 text-sm font-semibold text-zinc-900">{format(new Date(form.entryDate), 'dd MMM yyyy')}</p>
-                      </div>
-                      <div className="rounded-2xl border border-white/80 bg-white/90 px-3 py-2 shadow-sm">
-                        <p className="text-[10px] font-mono uppercase tracking-[0.2em] text-zinc-400">Entry Type</p>
-                        <p className={`mt-1 text-sm font-semibold ${form.type === 'expense' ? 'text-red-600' : 'text-emerald-600'}`}>
-                          {form.type === 'expense' ? 'Expense' : 'Investment'}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setIsModalOpen(false);
-                      resetForm();
-                    }}
-                    className="rounded-full border border-white/80 bg-white/90 p-2.5 text-zinc-400 shadow-sm transition-colors hover:bg-zinc-100 hover:text-zinc-600"
-                  >
-                    <X className="h-5 w-5" />
-                  </button>
-                </div>
-              </div>
+      <ExpenseEntryModal
+        isOpen={isModalOpen}
+        onClose={() => {
+          setIsModalOpen(false);
+          setEditingEntry(null);
+        }}
+        editingEntry={editingEntry}
+        onCreatedEntry={handleCreatedEntry}
+      />
 
-              <form onSubmit={handleSave} className="flex-1 space-y-6 overflow-y-auto p-5 sm:p-6">
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.1fr_0.9fr]">
-                  <label className="block">
-                    <span className="mb-2 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Amount</span>
-                    <div className="rounded-[1.35rem] border border-zinc-200 bg-zinc-50 px-4 py-4 shadow-inner shadow-white">
-                      <div className="flex items-center gap-3">
-                        <span className="text-xl font-bold text-orange-500">{currentOrg?.settings.currency === 'INR' ? '₹' : currentOrg?.settings.currency}</span>
-                        <input
-                          required
-                          min="0.01"
-                          step="0.01"
-                          type="number"
-                          value={form.amount}
-                          onChange={(event) => setForm((prev) => ({ ...prev, amount: event.target.value }))}
-                          className="w-full bg-transparent text-2xl font-bold text-zinc-900 outline-none placeholder:text-zinc-300"
-                          placeholder="0.00"
-                        />
-                      </div>
-                    </div>
-                  </label>
-
-                  <label className="block">
-                    <span className="mb-2 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Date</span>
-                    <PremiumDateField
-                      value={form.entryDate}
-                      onChange={(nextValue) => setForm((prev) => ({ ...prev, entryDate: nextValue || format(new Date(), 'yyyy-MM-dd') }))}
-                      className="w-full"
-                    />
-                  </label>
-                </div>
-
-                <label className="block">
-                  <span className="mb-2 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Name / Reason</span>
-                  <input
-                    required
-                    type="text"
-                    value={form.name}
-                    onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
-                    className="w-full rounded-[1.35rem] border border-zinc-200 bg-zinc-50 px-4 py-4 text-base text-zinc-900 outline-none transition-all placeholder:text-zinc-400 focus:border-orange-400 focus:ring-4 focus:ring-orange-100"
-                    placeholder="Petrol, food, workshop advance, bank transfer..."
-                  />
-                </label>
-
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_1fr]">
-                  <div className="rounded-[1.6rem] border border-zinc-200 bg-zinc-50/80 p-4">
-                    <span className="mb-3 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Type</span>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setForm((prev) => ({ ...prev, type: 'expense' }))}
-                        className={`rounded-2xl border px-4 py-4 text-left transition-all ${
-                          form.type === 'expense'
-                            ? 'border-red-200 bg-white text-red-600 shadow-sm'
-                            : 'border-transparent bg-transparent text-zinc-500'
-                        }`}
-                      >
-                        <TrendingDown className="mb-2 h-4 w-4" />
-                        <p className="text-sm font-bold">Expense</p>
-                        <p className="mt-1 text-xs text-zinc-400">Outgoing amount</p>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setForm((prev) => ({ ...prev, type: 'investment' }))}
-                        className={`rounded-2xl border px-4 py-4 text-left transition-all ${
-                          form.type === 'investment'
-                            ? 'border-emerald-200 bg-white text-emerald-600 shadow-sm'
-                            : 'border-transparent bg-transparent text-zinc-500'
-                        }`}
-                      >
-                        <TrendingUp className="mb-2 h-4 w-4" />
-                        <p className="text-sm font-bold">Investment</p>
-                        <p className="mt-1 text-xs text-zinc-400">Incoming capital</p>
-                      </button>
-                    </div>
-                  </div>
-
-                  <label className="block rounded-[1.6rem] border border-zinc-200 bg-zinc-50/80 p-4">
-                    <span className="mb-3 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Category</span>
-                    <AppSelect
-                      value={form.category}
-                      onChange={(value) => setForm((prev) => ({ ...prev, category: value as ExpenseEntry['category'] }))}
-                      options={CATEGORIES.map((category) => ({ value: category, label: category }))}
-                      buttonClassName="rounded-2xl bg-white py-4 text-base font-semibold"
-                    />
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.15fr_0.85fr]">
-                  <label className="block">
-                    <span className="mb-2 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Remark / Note</span>
-                    <textarea
-                      value={form.note}
-                      onChange={(event) => setForm((prev) => ({ ...prev, note: event.target.value }))}
-                      className="h-36 w-full rounded-[1.35rem] border border-zinc-200 bg-zinc-50 px-4 py-4 text-base text-zinc-900 outline-none transition-all placeholder:text-zinc-400 focus:border-orange-400 focus:ring-4 focus:ring-orange-100"
-                      placeholder="Optional note, receipt reference, transfer details, or context for the team."
-                    />
-                  </label>
-
-                  <div className="rounded-[1.6rem] border border-dashed border-zinc-300 bg-zinc-50/70 p-4">
-                    <span className="mb-2 block text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">Attachment</span>
-                    <label className="flex h-full min-h-[11rem] cursor-pointer flex-col items-center justify-center rounded-[1.25rem] border border-zinc-200 bg-white px-4 py-5 text-center transition-all hover:border-orange-300 hover:bg-orange-50/50">
-                      <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-50 text-orange-500">
-                        <ImageIcon className="h-5 w-5" />
-                      </div>
-                      <p className="text-sm font-bold text-zinc-900">
-                        {form.attachmentName ? 'Replace attachment' : 'Upload receipt or bill'}
-                      </p>
-                      <p className="mt-1 text-xs leading-5 text-zinc-500">
-                        Image or PDF, up to 850 KB.
-                      </p>
-                      {form.attachmentName && (
-                        <div className="mt-3 rounded-full bg-zinc-100 px-3 py-1 text-xs font-medium text-zinc-600">
-                          {form.attachmentName}
-                        </div>
-                      )}
-                      <input
-                        type="file"
-                        accept="image/*,.pdf"
-                        onChange={(event) => handleAttachmentChange(event.target.files?.[0])}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div className="flex flex-col-reverse gap-3 border-t border-zinc-100 pt-2 sm:flex-row sm:items-center sm:justify-end">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsModalOpen(false);
-                      resetForm();
-                    }}
-                    className="rounded-2xl border border-zinc-200 px-5 py-3 text-sm font-semibold text-zinc-700 hover:bg-zinc-50"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="rounded-2xl bg-orange-500 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-orange-200 transition-all hover:bg-orange-600 disabled:opacity-50"
-                  >
-                    {saving ? (editingEntry ? 'Updating...' : 'Saving...') : (editingEntry ? 'Update Entry' : 'Save Entry')}
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      <ExpenseCsvImportModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        onImported={handleCreatedEntry}
+      />
 
       <SuperDeleteConfirmModal
         isOpen={!!deleteEntry}

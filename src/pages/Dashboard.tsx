@@ -55,6 +55,7 @@ import {
 import { formatCurrency } from '../utils/currency';
 import { PremiumRangeCalendar } from '../components/PremiumRangeCalendar';
 import { PasscodeUnlockCard } from '../components/PasscodeUnlockCard';
+import { ExpenseEntryModal } from '../components/ExpenseEntryModal';
 import { readSessionFlag, writeSessionFlag } from '../utils/passcodeLock';
 import {
   DashboardPeriodFilter,
@@ -387,6 +388,7 @@ export const Dashboard: React.FC = () => {
   const [calendarMonth, setCalendarMonth] = useState(startOfMonth(new Date()));
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [isMetricsExpanded, setIsMetricsExpanded] = useState(false);
+  const [isAddExpenseOpen, setIsAddExpenseOpen] = useState(false);
 
   // Overview & Cash/Credit Password Protection States
   const [isOverviewUnlocked, setIsOverviewUnlocked] = useState<boolean>(() => readSessionFlag(OVERVIEW_UNLOCKED_STORAGE_KEY));
@@ -582,28 +584,81 @@ export const Dashboard: React.FC = () => {
     showNewSale,
     showReceiveStock,
     showAddItem,
+    showAddExpense,
   }: {
     showNewSale: boolean;
     showReceiveStock: boolean;
     showAddItem: boolean;
-  }) => (
-    <div className="bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
-      <div className="p-6 border-b border-zinc-100">
-        <h3 className="font-bold text-zinc-900">Quick Actions</h3>
+    showAddExpense: boolean;
+  }) => {
+    const topActionCount = [showNewSale, showReceiveStock, showAddItem].filter(Boolean).length;
+    const desktopGridColsClass =
+      topActionCount === 1
+        ? 'lg:grid-cols-1'
+        : topActionCount === 2
+          ? 'sm:grid-cols-2 lg:grid-cols-2'
+          : topActionCount === 0
+            ? 'sm:grid-cols-1'
+            : 'sm:grid-cols-2 lg:grid-cols-3';
+
+    return (
+      <div className="space-y-4">
+        {topActionCount > 0 && (
+          <div className="bg-white rounded-2xl border border-zinc-200 shadow-sm overflow-hidden">
+            <div className="p-6 border-b border-zinc-100">
+              <h3 className="font-bold text-zinc-900">Quick Actions</h3>
+            </div>
+            <div className={`p-4 grid grid-cols-1 ${desktopGridColsClass} gap-3`}>
+              {showNewSale && (
+                <QuickActionLink
+                  to="/sales/new"
+                  icon={ShoppingCart}
+                  label="New Sale"
+                  desc="Create customer invoice"
+                  color="orange"
+                />
+              )}
+              {showReceiveStock && (
+                <QuickActionLink
+                  to="/purchases/new"
+                  icon={Package}
+                  label="Receive Stock"
+                  desc="Add inventory from supplier"
+                  color="blue"
+                />
+              )}
+              {showAddItem && (
+                <QuickActionLink
+                  to="/items"
+                  icon={Plus}
+                  label="Add Item"
+                  desc="Register new product"
+                  color="zinc"
+                />
+              )}
+            </div>
+          </div>
+        )}
+        {showAddExpense && (
+          <div
+            className={
+              topActionCount > 0
+                ? `px-4 border border-transparent grid grid-cols-1 ${desktopGridColsClass} gap-3`
+                : 'grid grid-cols-1 md:grid-cols-3 gap-4'
+            }
+          >
+            <button
+              type="button"
+              onClick={() => setIsAddExpenseOpen(true)}
+              className="w-full inline-flex items-center justify-center rounded-xl bg-red-600 hover:bg-red-700 px-6 py-3.5 text-sm font-semibold text-white text-center shadow-sm transition-all active:scale-[0.99] cursor-pointer"
+            >
+              Add Expense
+            </button>
+          </div>
+        )}
       </div>
-      <div className="p-4 grid grid-cols-1 md:grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3">
-        {showNewSale && (
-          <QuickActionLink to="/sales/new" icon={ShoppingCart} label="New Sale" desc="Create customer invoice" color="orange" />
-        )}
-        {showReceiveStock && (
-          <QuickActionLink to="/purchases/new" icon={Package} label="Receive Stock" desc="Add inventory from supplier" color="blue" />
-        )}
-        {showAddItem && (
-          <QuickActionLink to="/items" icon={Plus} label="Add Item" desc="Register new product" color="zinc" />
-        )}
-      </div>
-    </div>
-  );
+    );
+  };
 
   const renderOwnerDashboard = () => (
     <div className="space-y-8">
@@ -710,7 +765,7 @@ export const Dashboard: React.FC = () => {
         </>
       )}
 
-      {renderQuickActionsCard({ showNewSale: true, showReceiveStock: true, showAddItem: true })}
+      {renderQuickActionsCard({ showNewSale: true, showReceiveStock: true, showAddItem: true, showAddExpense: true })}
     </div>
   );
 
@@ -751,7 +806,10 @@ export const Dashboard: React.FC = () => {
     const showNewSaleAction = hasModulePermission('sales');
     const showReceiveStockAction = hasModulePermission('purchases');
     const showAddItemAction = hasModulePermission('inventory');
-    const showQuickActions = showNewSaleAction || showReceiveStockAction || showAddItemAction;
+    const showAddExpenseAction =
+      hasModulePermission('expenseTracker') && (currentOrg?.settings?.modules?.expenseTracker ?? true);
+    const showQuickActions =
+      showNewSaleAction || showReceiveStockAction || showAddItemAction || showAddExpenseAction;
 
     return (
       <div className="space-y-8">
@@ -879,6 +937,7 @@ export const Dashboard: React.FC = () => {
             showNewSale: showNewSaleAction,
             showReceiveStock: showReceiveStockAction,
             showAddItem: showAddItemAction,
+            showAddExpense: showAddExpenseAction,
           })}
       </div>
     );
@@ -1240,6 +1299,11 @@ export const Dashboard: React.FC = () => {
           </div>
         )}
       </AnimatePresence>
+
+      <ExpenseEntryModal
+        isOpen={isAddExpenseOpen}
+        onClose={() => setIsAddExpenseOpen(false)}
+      />
     </div>
   );
 };
@@ -1498,8 +1562,8 @@ const StatCard = ({ label, value, trend, icon: Icon, color, className = '' }: an
   );
 };
 
-const QuickActionLink = ({ to, icon: Icon, label, desc, color }: any) => (
-  <Link to={to} className="w-full flex items-center justify-between p-4 rounded-xl border border-zinc-100 hover:border-zinc-200 hover:bg-zinc-50 transition-all group">
+const QuickActionLink = ({ to, icon: Icon, label, desc, color, className = '' }: any) => (
+  <Link to={to} className={`w-full flex items-center justify-between p-4 rounded-xl border border-zinc-100 hover:border-zinc-200 hover:bg-zinc-50 transition-all group ${className}`}>
     <div className="flex items-center gap-3">
       <div className={`w-10 h-10 rounded-lg bg-zinc-50 flex items-center justify-center group-hover:bg-white transition-colors`}>
         <Icon className={`w-5 h-5 text-zinc-600`} />
