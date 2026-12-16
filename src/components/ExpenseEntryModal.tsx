@@ -20,6 +20,17 @@ export const EXPENSE_CATEGORIES: ExpenseCategory[] = [
   'Others',
 ];
 
+const CATEGORY_CHIP_ROWS: { categories: ExpenseCategory[]; rowClassName: string }[] = [
+  {
+    categories: ['Food', 'Transportation', 'Salary', 'Commission'],
+    rowClassName: 'flex flex-nowrap items-center justify-between gap-1 sm:gap-2',
+  },
+  {
+    categories: ['Raw Material', 'Dispenser', 'Others'],
+    rowClassName: 'flex flex-nowrap items-center gap-1.5 sm:gap-2',
+  },
+];
+
 export const TRANSPORTATION_PEOPLE: TransportationPerson[] = [
   'Sinan',
   'Rimshad',
@@ -422,30 +433,34 @@ export const ExpenseEntryModal: React.FC<ExpenseEntryModalProps> = ({
                   <span className="mb-2 block text-[10px] font-bold uppercase tracking-[0.16em] text-zinc-400">
                     Category
                   </span>
-                  <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Category">
-                    {EXPENSE_CATEGORIES.map((category) => {
-                      const isSelected = form.category === category;
-                      const style = CATEGORY_CHIP_STYLES[category];
-                      return (
-                        <button
-                          key={category}
-                          type="button"
-                          role="radio"
-                          aria-checked={isSelected}
-                          onClick={() =>
-                            setForm((prev) => ({
-                              ...prev,
-                              category,
-                            }))
-                          }
-                          className={`rounded-full border px-2 py-2 text-xs font-semibold transition-all cursor-pointer sm:px-3 ${
-                            isSelected ? style.selected : style.unselected
-                          }`}
-                        >
-                          {category}
-                        </button>
-                      );
-                    })}
+                  <div className="space-y-2" role="radiogroup" aria-label="Category">
+                    {CATEGORY_CHIP_ROWS.map((row, rowIndex) => (
+                      <div key={rowIndex} className={row.rowClassName}>
+                        {row.categories.map((category) => {
+                          const isSelected = form.category === category;
+                          const style = CATEGORY_CHIP_STYLES[category];
+                          return (
+                            <button
+                              key={category}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              onClick={() =>
+                                setForm((prev) => ({
+                                  ...prev,
+                                  category,
+                                }))
+                              }
+                              className={`whitespace-nowrap rounded-full border px-2 py-1.5 text-[10.5px] font-semibold transition-all cursor-pointer min-[390px]:px-2.5 min-[390px]:text-xs sm:px-4 sm:py-2 sm:text-sm ${
+                                isSelected ? style.selected : style.unselected
+                              }`}
+                            >
+                              {category}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
                   </div>
                 </div>
 
