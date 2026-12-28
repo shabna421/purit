@@ -9,7 +9,7 @@ import { format } from 'date-fns';
 import { getItemDisplayName, getItemSkuLabel } from '../utils/items';
 import { resolveSaleCustomerDisplayName } from '../utils/customers';
 import { createInvoicePdfBlob, downloadInvoicePdf, printPdfBlob } from '../utils/reporting';
-import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 function formatQuantity(value: number) {
@@ -156,7 +156,7 @@ export const InvoicePage: React.FC = () => {
   const sellerEmail = currentOrg?.settings?.email || 'support@purit.com';
   const sellerGstin = currentOrg?.settings?.gstin || '32ABCDE1234F1Z5';
 
-  const [actionLoading, setActionLoading] = useState<'download' | 'print' | 'whatsapp' | null>(null);
+  const [actionLoading, setActionLoading] = useState<'download' | 'print' | null>(null);
 
   const fetchFreshInvoiceSnapshotAndRecalculate = async () => {
     if (!currentOrg || !id) return null;
@@ -303,31 +303,13 @@ export const InvoicePage: React.FC = () => {
     }
   };
 
-  const handleShareWhatsApp = async () => {
-    if (actionLoading) return;
-    setActionLoading('whatsapp');
-    try {
-      const freshSnapshot = await fetchFreshInvoiceSnapshotAndRecalculate();
-      if (!freshSnapshot) return;
-
-      const pdfData = buildInvoicePdfDataFromSnapshot(freshSnapshot);
-      if (!pdfData) return;
-
-      const filename = freshSnapshot.sale.isGstBill && freshSnapshot.sale.gstBillNumber
-        ? `invoice-${freshSnapshot.sale.gstBillNumber}.pdf`
-        : `invoice-${freshSnapshot.sale.id.slice(-8).toUpperCase()}.pdf`;
-
-      const blob = createInvoicePdfBlob(pdfData);
-
-      await sharePdfViaWhatsApp({
-        blob,
-        filename,
-      });
-    } catch (err) {
-      console.error('Error sharing invoice PDF via WhatsApp:', err);
-    } finally {
-      setActionLoading(null);
-    }
+  const handleShareWhatsApp = () => {
+    if (!sale) return;
+    const invoiceUrl = buildAppUrl(`/sales/${encodeURIComponent(sale.id)}/invoice`);
+    openWhatsAppPdfLink({
+      phone: customer?.phone,
+      url: invoiceUrl,
+    });
   };
 
   if (loading) {
@@ -422,15 +404,11 @@ export const InvoicePage: React.FC = () => {
               type="button"
               onClick={handleShareWhatsApp}
               disabled={actionLoading !== null}
-              title="Share invoice PDF via WhatsApp"
-              aria-label="Share invoice PDF via WhatsApp"
+              title="Send invoice link via WhatsApp"
+              aria-label="Send invoice link via WhatsApp"
               className="flex items-center justify-center sm:gap-1.5 px-2.5 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
             >
-              {actionLoading === 'whatsapp' ? (
-                <Loader2 className="w-4 h-4 animate-spin text-white shrink-0" />
-              ) : (
-                <WhatsAppIcon className="w-4 h-4 shrink-0" />
-              )}
+              <WhatsAppIcon className="w-4 h-4 shrink-0" />
               <span className="hidden sm:inline">WhatsApp</span>
             </button>
           </div>

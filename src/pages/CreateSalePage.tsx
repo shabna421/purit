@@ -18,7 +18,7 @@ import { formatStatCurrency } from '../utils/currency';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import { format } from 'date-fns';
 import { createInvoicePdfBlob, downloadInvoicePdf, printPdfBlob } from '../utils/reporting';
-import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 import {
   getMinimumQuantity,
@@ -211,7 +211,7 @@ export const CreateSalePage: React.FC = () => {
     customer: Customer | null;
     location: InventoryLocation | null;
   } | null>(null);
-  const [invoiceActionLoading, setInvoiceActionLoading] = useState<'download' | 'print' | 'whatsapp' | null>(null);
+  const [invoiceActionLoading, setInvoiceActionLoading] = useState<'download' | 'print' | null>(null);
   const [includeOldBalance, setIncludeOldBalance] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('purit_invoice_include_old_balance_v2');
@@ -969,102 +969,14 @@ export const CreateSalePage: React.FC = () => {
     }
   };
 
-  const handleShareInvoiceWhatsApp = async (data: { sale: Sale; customer: Customer | null; location: InventoryLocation | null }) => {
-    const { sale, customer, location } = data;
-    if (!sale || !currentOrg || invoiceActionLoading) return;
-
-    setInvoiceActionLoading('whatsapp');
-    try {
-      const snapshot = await fetchFreshInvoiceSnapshot(sale.id);
-      const activeSale = snapshot?.sale || sale;
-      const activeCustomer = snapshot?.customer || customer;
-      const activeLocation = snapshot?.location || location;
-      const activeItems = snapshot?.items || items;
-      const oldDueAmount = snapshot?.oldDueAmount ?? (activeSale.previousDueAmount ?? 0);
-      const totalPaid = snapshot?.paidAmount ?? (activeSale.paymentType === 'credit' ? (activeSale.paidAmount || 0) : activeSale.totalAmount);
-      const currentBillDue = snapshot?.currentBillDueAmount ?? Math.max(0, activeSale.totalAmount - totalPaid);
-      const totalOutstanding = snapshot?.totalOutstanding ?? (oldDueAmount + currentBillDue);
-      const paidStatus = snapshot?.paidStatus ?? (currentBillDue <= 0.001 ? 'PAID' : (totalPaid > 0.001 ? 'PARTIALLY PAID' : 'UNPAID'));
-
-      const customInvoiceNumber = activeSale.isGstBill && activeSale.gstBillNumber ? activeSale.gstBillNumber : `#${activeSale.id.slice(-8).toUpperCase()}`;
-
-      const sellerName = currentOrg.settings?.storeName || currentOrg.name || 'Purit Network';
-      const sellerTagline = currentOrg.settings?.tagline || 'smart inventory management';
-      const sellerAddress = currentOrg.settings?.address || 'Main Warehouse\nKozhikode, Kerala - 673631';
-      const sellerPhone = currentOrg.settings?.phone || '+91 98765 43210';
-      const sellerEmail = currentOrg.settings?.email || 'support@purit.com';
-      const sellerGstin = currentOrg.settings?.gstin || '32ABCDE1234F1Z5';
-
-      const pdfData = {
-        organizationName: sellerName,
-        organizationSubtitle: sellerTagline,
-        sellerName,
-        sellerAddress,
-        sellerPhone,
-        sellerEmail,
-        sellerGstin,
-        invoiceTitle: 'Sales Invoice',
-        invoiceNumber: customInvoiceNumber,
-        currencyCode: currentOrg.settings.currency,
-        customerName: activeCustomer?.name || 'Walk-in Customer',
-        customerAddress: activeCustomer?.address || 'N/A',
-        customerPhone: activeCustomer?.phone,
-        customerEmail: activeCustomer?.email,
-        customerGstin: activeCustomer?.gstin,
-        customerDetails: [
-          activeCustomer?.shopName || activeCustomer?.route,
-          activeCustomer?.address || 'N/A',
-          activeCustomer?.phone ? `Phone: ${activeCustomer.phone}` : null,
-          activeCustomer?.email ? `Email: ${activeCustomer.email}` : null,
-          activeCustomer?.gstin ? `GSTIN: ${activeCustomer.gstin}` : null,
-        ].filter(Boolean) as string[],
-        detailRows: [
-          { label: 'Date', value: format(activeSale.timestamp, 'MMM dd, yyyy HH:mm') },
-          { label: 'Payment', value: activeSale.paymentType.toUpperCase() },
-          { label: 'Status', value: paidStatus },
-          { label: 'Location', value: activeLocation?.name || 'Main Warehouse' },
-        ],
-        items: activeSale.items.map((line) => {
-          const item = activeItems.find((entry) => entry.id === line.itemId);
-          return {
-            description: getItemDisplayName(item),
-            sku: item?.isDeleted ? 'DELETED' : getItemSkuLabel(item),
-            quantity: line.quantity,
-            unitPrice: line.unitPrice,
-            subtotal: line.subtotal,
-          };
-        }),
-        subtotal: activeSale.totalAmount - (activeSale.taxAmount || 0),
-        taxLabel: activeSale.isGstBill
-          ? `GST (${activeSale.taxRate ?? 18}%)`
-          : (activeSale.taxAmount > 0 ? `Tax (${activeSale.taxRate ?? (currentOrg.settings.taxRate ?? 0)}%)` : undefined),
-        taxAmount: activeSale.taxAmount || 0,
-        total: activeSale.totalAmount,
-        paidAmount: totalPaid,
-        oldDueAmount,
-        currentBillAmount: activeSale.totalAmount,
-        currentBillDueAmount: currentBillDue,
-        totalOutstanding,
-        grandTotalAmount: totalOutstanding,
-        paidStatus,
-        paymentType: activeSale.paymentType,
-        notes: activeSale.notes,
-        footerReference: activeSale.isGstBill && activeSale.gstBillNumber ? activeSale.gstBillNumber : activeSale.id,
-        includeOldBalance,
-      };
-
-      const blob = createInvoicePdfBlob(pdfData);
-      const filename = activeSale.isGstBill && activeSale.gstBillNumber ? `invoice-${activeSale.gstBillNumber}.pdf` : `invoice-${activeSale.id.slice(-8).toUpperCase()}.pdf`;
-
-      await sharePdfViaWhatsApp({
-        blob,
-        filename,
-      });
-    } catch (err) {
-      console.error('Error sharing invoice PDF via WhatsApp:', err);
-    } finally {
-      setInvoiceActionLoading(null);
-    }
+  const handleShareInvoiceWhatsApp = (data: { sale: Sale; customer: Customer | null; location: InventoryLocation | null }) => {
+    const { sale, customer } = data;
+    if (!sale) return;
+    const invoiceUrl = buildAppUrl(`/sales/${encodeURIComponent(sale.id)}/invoice`);
+    openWhatsAppPdfLink({
+      phone: customer?.phone,
+      url: invoiceUrl,
+    });
   };
 
   const handlePrintInvoice = async (data: { sale: Sale; customer: Customer | null; location: InventoryLocation | null }) => {
@@ -1913,14 +1825,10 @@ export const CreateSalePage: React.FC = () => {
                     type="button"
                     onClick={() => handleShareInvoiceWhatsApp(completedSaleData)}
                     disabled={invoiceActionLoading !== null}
-                    title="Share invoice PDF via WhatsApp"
+                    title="Send invoice link via WhatsApp"
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] py-3 px-4 text-xs sm:text-sm font-bold text-white transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
-                    {invoiceActionLoading === 'whatsapp' ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-white shrink-0" />
-                    ) : (
-                      <WhatsAppIcon className="h-4 w-4 shrink-0" />
-                    )}
+                    <WhatsAppIcon className="h-4 w-4 shrink-0" />
                     <span>WhatsApp</span>
                   </button>
                 </div>

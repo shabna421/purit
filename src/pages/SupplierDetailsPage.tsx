@@ -37,8 +37,8 @@ import {
 } from 'lucide-react';
 import { formatCurrency } from '../utils/currency';
 import { getItemDisplayName } from '../utils/items';
-import { createTablePdfBlob, downloadExcelWorkbook, downloadTablePdf, printHtml } from '../utils/reporting';
-import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { downloadExcelWorkbook, downloadTablePdf, printHtml } from '../utils/reporting';
+import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 import { useNotifications } from '../notifications';
 import { motion, AnimatePresence } from 'motion/react';
@@ -98,7 +98,6 @@ export default function SupplierDetailsPage() {
   const [editingTx, setEditingTx] = useState<PaymentRecord | null>(null);
   const [deletingTx, setDeletingTx] = useState<PaymentRecord | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
 
   // Form states for editing
   const [editAmount, setEditAmount] = useState<number>(0);
@@ -421,40 +420,13 @@ export default function SupplierDetailsPage() {
     );
   };
 
-  const handleSharePdfWhatsApp = async () => {
-    if (!supplier || !currentOrg || isSharingWhatsApp) return;
-    setIsSharingWhatsApp(true);
-    try {
-      const filename = `supplier-balance-history-${supplier.name.replace(/\s+/g, '-').toLowerCase()}.pdf`;
-      const blob = createTablePdfBlob(
-        'Supplier Balance History',
-        [
-          `Supplier: ${supplier.name}`,
-          `Current Balance: ${formatCurrency(supplier.balance, currentOrg.settings.currency)}`,
-          `Transactions: ${filteredSummary.count}`,
-        ],
-        ['Date', 'Type', 'Direction', 'Amount', 'Balance After', 'Remark', 'Reference'],
-        filteredEntries.map((entry) => [
-          format(entry.timestamp, 'dd MMM yyyy HH:mm'),
-          entry.type,
-          entry.tone === 'increase' ? 'Added' : 'Reduced',
-          formatCurrency(entry.amount, currentOrg.settings.currency),
-          formatCurrency(entry.balanceAfter || 0, currentOrg.settings.currency),
-          entry.note,
-          entry.reference,
-        ])
-      );
-
-      await sharePdfViaWhatsApp({
-        blob,
-        filename,
-      });
-    } catch (err) {
-      console.error('Error sharing supplier PDF via WhatsApp:', err);
-      notifyError('Failed to share PDF via WhatsApp');
-    } finally {
-      setIsSharingWhatsApp(false);
-    }
+  const handleSharePdfWhatsApp = () => {
+    if (!supplier) return;
+    const supplierUrl = buildAppUrl(`/suppliers/${encodeURIComponent(supplier.id)}`);
+    openWhatsAppPdfLink({
+      phone: supplier.phone,
+      url: supplierUrl,
+    });
   };
 
   const handlePrint = () => {
@@ -552,15 +524,10 @@ export default function SupplierDetailsPage() {
             <button
               type="button"
               onClick={handleSharePdfWhatsApp}
-              disabled={isSharingWhatsApp}
-              title="Share PDF via WhatsApp"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] px-3 py-2 text-xs sm:text-sm font-semibold text-white transition-colors disabled:opacity-60 whitespace-nowrap"
+              title="Send supplier ledger link via WhatsApp"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] px-3 py-2 text-xs sm:text-sm font-semibold text-white transition-colors whitespace-nowrap"
             >
-              {isSharingWhatsApp ? (
-                <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-              ) : (
-                <WhatsAppIcon className="h-4 w-4 shrink-0" />
-              )}
+              <WhatsAppIcon className="h-4 w-4 shrink-0" />
               <span>WhatsApp</span>
             </button>
           </div>

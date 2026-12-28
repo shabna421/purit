@@ -40,7 +40,7 @@ import {
   toCompactCurrency,
   toCleanNumber,
 } from '../utils/reporting';
-import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
 import { WhatsAppIcon } from './WhatsAppIcon';
 import { PremiumDateRangePicker } from './PremiumDateRangePicker';
 
@@ -52,6 +52,9 @@ type CustomerLedgerModalProps = {
   sales: Sale[];
   paymentRecords: PaymentRecord[];
   itemsMap?: Map<string, string>; // item id -> item name
+  initialStartDate?: string;
+  initialEndDate?: string;
+  initialViewMode?: 'selector' | 'preview';
 };
 
 function labelForPaymentRecord(record: PaymentRecord) {
@@ -245,20 +248,28 @@ export function CustomerLedgerModal({
   sales,
   paymentRecords,
   itemsMap = new Map(),
+  initialStartDate,
+  initialEndDate,
+  initialViewMode,
 }: CustomerLedgerModalProps) {
   const [customerData, setCustomerData] = useState<Customer>(customer);
   const [salesData, setSalesData] = useState<Sale[]>(sales);
   const [paymentRecordsData, setPaymentRecordsData] = useState<PaymentRecord[]>(paymentRecords);
   const [currentItemsMap, setCurrentItemsMap] = useState<Map<string, string>>(itemsMap);
-  const [actionLoading, setActionLoading] = useState<'preview' | 'download' | 'print' | 'whatsapp' | null>(null);
+  const [actionLoading, setActionLoading] = useState<'preview' | 'download' | 'print' | null>(null);
 
-  const [rangeType, setRangeType] = useState<'this-month' | 'last-month' | 'custom'>('this-month');
-  const [startDate, setStartDate] = useState(() => format(startOfMonth(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(() => format(endOfMonth(new Date()), 'yyyy-MM-dd'));
+  const hasInitialRange = Boolean(initialStartDate && initialEndDate);
+  const [rangeType, setRangeType] = useState<'this-month' | 'last-month' | 'custom'>(
+    hasInitialRange ? 'custom' : 'this-month'
+  );
+  const [startDate, setStartDate] = useState(() => initialStartDate || format(startOfMonth(new Date()), 'yyyy-MM-dd'));
+  const [endDate, setEndDate] = useState(() => initialEndDate || format(endOfMonth(new Date()), 'yyyy-MM-dd'));
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
 
   // View state: 'selector' (range selection & summary) vs 'preview' (full statement preview)
-  const [viewMode, setViewMode] = useState<'selector' | 'preview'>('selector');
+  const [viewMode, setViewMode] = useState<'selector' | 'preview'>(
+    initialViewMode || 'selector'
+  );
 
   const fetchFreshSnapshot = async () => {
     if (!currentOrg?.id || !customer?.id) {
@@ -396,38 +407,21 @@ export function CustomerLedgerModal({
     }
   };
 
-  const handleShareWhatsApp = async () => {
-    if (actionLoading) return;
-    setActionLoading('whatsapp');
-    try {
-      const fresh = await fetchFreshSnapshot();
-      const freshCalculations = calculateCustomerLedgerData({
-        customer: fresh.customer,
-        currentOrg,
-        sales: fresh.sales,
-        paymentRecords: fresh.paymentRecords,
-        itemsMap: fresh.itemsMap,
-        startDate,
-        endDate,
-      });
-      if (!freshCalculations) return;
+  const handleShareWhatsApp = () => {
+    const activeCustomer = customerData || customer;
+    if (!activeCustomer?.id) return;
+    const params = new URLSearchParams({
+      ledger: 'true',
+      view: 'preview',
+    });
+    if (startDate) params.set('start', startDate);
+    if (endDate) params.set('end', endDate);
 
-      const filename = `customer-ledger-${fresh.customer.name.replace(/\s+/g, '-').toLowerCase()}-${format(
-        freshCalculations.start,
-        'yyyyMMdd'
-      )}-${format(freshCalculations.end, 'yyyyMMdd')}.pdf`;
-
-      const blob = createCustomerLedgerPdfBlob(freshCalculations.pdfData);
-
-      await sharePdfViaWhatsApp({
-        blob,
-        filename,
-      });
-    } catch (err) {
-      console.error('Error sharing customer ledger PDF via WhatsApp:', err);
-    } finally {
-      setActionLoading(null);
-    }
+    const ledgerUrl = buildAppUrl(`/customers/${encodeURIComponent(activeCustomer.id)}?${params.toString()}`);
+    openWhatsAppPdfLink({
+      phone: activeCustomer.phone,
+      url: ledgerUrl,
+    });
   };
 
   const handlePrintPreview = async () => {
@@ -913,14 +907,10 @@ export function CustomerLedgerModal({
                 type="button"
                 onClick={handleShareWhatsApp}
                 disabled={actionLoading !== null || !ledgerData}
-                title="Share PDF via WhatsApp"
+                title="Send ledger link via WhatsApp"
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 sm:px-4 py-2.5 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] text-xs sm:text-sm font-bold text-white shadow-lg shadow-emerald-500/20 transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                {actionLoading === 'whatsapp' ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-white shrink-0" />
-                ) : (
-                  <WhatsAppIcon className="h-4 w-4 shrink-0" />
-                )}
+                <WhatsAppIcon className="h-4 w-4 shrink-0" />
                 <span>WhatsApp</span>
               </button>
             </div>
