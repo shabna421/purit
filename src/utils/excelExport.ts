@@ -10,7 +10,7 @@ import {
 import { Customer, Item, Sale } from '../types';
 import { getItemDisplayName } from './items';
 import { getCachedKnownCustomerName } from './customers';
-import { downloadSalesReportPdf, SalesReportPdfRow } from './reporting';
+import { createSalesReportPdfBlob, downloadBlob, SalesReportPdfRow } from './reporting';
 import {
   getRecordTimestampMs,
   getSaleProfit,
@@ -276,7 +276,7 @@ export function formatExportPeriodLabel(
   return format(new Date(), 'dd MMM yyyy');
 }
 
-export function exportSalesToPdf({
+export function createSalesReportPdfExport({
   sales,
   customers,
   items,
@@ -306,7 +306,7 @@ export function exportSalesToPdf({
   currencyCode?: string;
   deletedCustomerNames?: Record<string, string>;
   orgId?: string;
-}): { filename: string; count: number; summary: SalesExportSummary } {
+}): { blob: Blob; filename: string; periodLabel: string; count: number; summary: SalesExportSummary } {
   const customersById = new Map(customers.map((customer) => [customer.id, customer]));
   const itemsById = new Map(items.map((item) => [item.id, item]));
 
@@ -317,7 +317,7 @@ export function exportSalesToPdf({
   const filename = buildSalesReportFilename(preset, startDate, endDate);
   const periodLabel = formatExportPeriodLabel(preset, startDate, endDate);
 
-  downloadSalesReportPdf(filename, {
+  const blob = createSalesReportPdfBlob({
     organizationName: organizationName || 'Purit',
     organizationSubtitle,
     sellerPhone,
@@ -336,5 +336,15 @@ export function exportSalesToPdf({
     },
   });
 
-  return { filename, count: rows.length, summary };
+  return { blob, filename, periodLabel, count: rows.length, summary };
+}
+
+export function exportSalesToPdf(params: Parameters<typeof createSalesReportPdfExport>[0]): {
+  filename: string;
+  count: number;
+  summary: SalesExportSummary;
+} {
+  const { blob, filename, count, summary } = createSalesReportPdfExport(params);
+  downloadBlob(blob, filename);
+  return { filename, count, summary };
 }

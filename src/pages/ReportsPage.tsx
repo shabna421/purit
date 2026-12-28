@@ -22,6 +22,8 @@ import { TableDisplayToggle } from '../components/TableDisplayToggle';
 import { useOrgTableDisplayMode } from '../hooks/useOrgTableDisplayMode';
 import { getItemDisplayName } from '../utils/items';
 import { downloadCsv, buildInventoryPdfBlob, printPdfBlob } from '../utils/reporting';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 type ReportType = 'sales' | 'purchases' | 'stock' | 'receivables' | 'payables';
 
@@ -38,6 +40,7 @@ export const ReportsPage: React.FC = () => {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [sharingWhatsApp, setSharingWhatsApp] = useState(false);
   const { tableDisplayMode, setTableDisplayMode, savingTableDisplayMode } = useOrgTableDisplayMode();
 
   const handleExportReport = () => {
@@ -102,6 +105,24 @@ export const ReportsPage: React.FC = () => {
     const activeItems = items.filter((item) => !item.isDeleted);
     const blob = buildInventoryPdfBlob(currentOrg.name, activeItems);
     printPdfBlob(blob, `inventory-status-report.pdf`);
+  };
+
+  const handleShareStockPdfWhatsApp = async () => {
+    if (!currentOrg || sharingWhatsApp) return;
+    setSharingWhatsApp(true);
+    try {
+      const activeItems = items.filter((item) => !item.isDeleted);
+      const blob = buildInventoryPdfBlob(currentOrg.name, activeItems);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename: 'inventory-status-report.pdf',
+      });
+    } catch (err) {
+      console.error('Error sharing stock PDF via WhatsApp:', err);
+    } finally {
+      setSharingWhatsApp(false);
+    }
   };
 
   useEffect(() => {
@@ -441,21 +462,39 @@ export const ReportsPage: React.FC = () => {
           <h2 className="text-3xl font-bold tracking-tight text-zinc-900">Reports</h2>
           <p className="text-zinc-500 font-serif italic">Analyze your business performance and financial health.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {reportType === 'stock' && (
-            <button
-              onClick={handlePrintStockPdf}
-              className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium hover:bg-gray-50"
-            >
-              <FileText className="w-4 h-4" />
-              Print PDF
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePrintStockPdf}
+                className="flex items-center gap-1.5 px-3 sm:px-4 py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium hover:bg-gray-50 whitespace-nowrap"
+              >
+                <FileText className="w-4 h-4 shrink-0" />
+                Print PDF
+              </button>
+              <button
+                type="button"
+                onClick={handleShareStockPdfWhatsApp}
+                disabled={sharingWhatsApp}
+                title="Share Stock PDF via WhatsApp"
+                className="flex items-center gap-1.5 px-3 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
+              >
+                {sharingWhatsApp ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <WhatsAppIcon className="w-4 h-4 shrink-0" />
+                )}
+                <span>WhatsApp</span>
+              </button>
+            </div>
           )}
           <button
+            type="button"
             onClick={handleExportReport}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium hover:bg-gray-50"
+            className="flex items-center gap-1.5 px-3 sm:px-4 py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium hover:bg-gray-50 whitespace-nowrap"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-4 h-4 shrink-0" />
             Export CSV
           </button>
         </div>

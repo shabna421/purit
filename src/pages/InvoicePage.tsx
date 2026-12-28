@@ -9,6 +9,8 @@ import { format } from 'date-fns';
 import { getItemDisplayName, getItemSkuLabel } from '../utils/items';
 import { resolveSaleCustomerDisplayName } from '../utils/customers';
 import { createInvoicePdfBlob, downloadInvoicePdf, printPdfBlob } from '../utils/reporting';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 function formatQuantity(value: number) {
   return Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/\.?0+$/, '');
@@ -154,7 +156,7 @@ export const InvoicePage: React.FC = () => {
   const sellerEmail = currentOrg?.settings?.email || 'support@purit.com';
   const sellerGstin = currentOrg?.settings?.gstin || '32ABCDE1234F1Z5';
 
-  const [actionLoading, setActionLoading] = useState<'download' | 'print' | null>(null);
+  const [actionLoading, setActionLoading] = useState<'download' | 'print' | 'whatsapp' | null>(null);
 
   const fetchFreshInvoiceSnapshotAndRecalculate = async () => {
     if (!currentOrg || !id) return null;
@@ -301,6 +303,33 @@ export const InvoicePage: React.FC = () => {
     }
   };
 
+  const handleShareWhatsApp = async () => {
+    if (actionLoading) return;
+    setActionLoading('whatsapp');
+    try {
+      const freshSnapshot = await fetchFreshInvoiceSnapshotAndRecalculate();
+      if (!freshSnapshot) return;
+
+      const pdfData = buildInvoicePdfDataFromSnapshot(freshSnapshot);
+      if (!pdfData) return;
+
+      const filename = freshSnapshot.sale.isGstBill && freshSnapshot.sale.gstBillNumber
+        ? `invoice-${freshSnapshot.sale.gstBillNumber}.pdf`
+        : `invoice-${freshSnapshot.sale.id.slice(-8).toUpperCase()}.pdf`;
+
+      const blob = createInvoicePdfBlob(pdfData);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename,
+      });
+    } catch (err) {
+      console.error('Error sharing invoice PDF via WhatsApp:', err);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
@@ -368,24 +397,43 @@ export const InvoicePage: React.FC = () => {
             />
             <span className="text-xs sm:text-sm font-semibold text-gray-800">Old Balance</span>
           </label>
-          <button 
-            type="button"
-            onClick={handleDownload}
-            disabled={actionLoading !== null}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-60"
-          >
-            {actionLoading === 'download' ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-orange-500" />
-                <span>Updating calculations...</span>
-              </>
-            ) : (
-              <>
-                <Download className="w-4 h-4" />
-                <span>Download PDF</span>
-              </>
-            )}
-          </button>
+          <div className="flex items-center gap-2">
+            <button 
+              type="button"
+              onClick={handleDownload}
+              disabled={actionLoading !== null}
+              title="Download PDF"
+              aria-label="Download PDF"
+              className="flex items-center justify-center sm:gap-1.5 px-2.5 sm:px-4 py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-60 whitespace-nowrap"
+            >
+              {actionLoading === 'download' ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin text-orange-500 shrink-0" />
+                  <span className="hidden sm:inline">Updating...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Download PDF</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleShareWhatsApp}
+              disabled={actionLoading !== null}
+              title="Share invoice PDF via WhatsApp"
+              aria-label="Share invoice PDF via WhatsApp"
+              className="flex items-center justify-center sm:gap-1.5 px-2.5 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
+            >
+              {actionLoading === 'whatsapp' ? (
+                <Loader2 className="w-4 h-4 animate-spin text-white shrink-0" />
+              ) : (
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
+              )}
+              <span className="hidden sm:inline">WhatsApp</span>
+            </button>
+          </div>
           <button 
             type="button"
             onClick={handlePrint}

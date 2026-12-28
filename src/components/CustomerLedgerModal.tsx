@@ -40,6 +40,8 @@ import {
   toCompactCurrency,
   toCleanNumber,
 } from '../utils/reporting';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { WhatsAppIcon } from './WhatsAppIcon';
 import { PremiumDateRangePicker } from './PremiumDateRangePicker';
 
 type CustomerLedgerModalProps = {
@@ -248,7 +250,7 @@ export function CustomerLedgerModal({
   const [salesData, setSalesData] = useState<Sale[]>(sales);
   const [paymentRecordsData, setPaymentRecordsData] = useState<PaymentRecord[]>(paymentRecords);
   const [currentItemsMap, setCurrentItemsMap] = useState<Map<string, string>>(itemsMap);
-  const [actionLoading, setActionLoading] = useState<'preview' | 'download' | 'print' | null>(null);
+  const [actionLoading, setActionLoading] = useState<'preview' | 'download' | 'print' | 'whatsapp' | null>(null);
 
   const [rangeType, setRangeType] = useState<'this-month' | 'last-month' | 'custom'>('this-month');
   const [startDate, setStartDate] = useState(() => format(startOfMonth(new Date()), 'yyyy-MM-dd'));
@@ -389,6 +391,40 @@ export function CustomerLedgerModal({
       downloadCustomerLedgerPdf(filename, freshCalculations.pdfData);
     } catch (err) {
       console.error('Error downloading fresh customer ledger PDF:', err);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleShareWhatsApp = async () => {
+    if (actionLoading) return;
+    setActionLoading('whatsapp');
+    try {
+      const fresh = await fetchFreshSnapshot();
+      const freshCalculations = calculateCustomerLedgerData({
+        customer: fresh.customer,
+        currentOrg,
+        sales: fresh.sales,
+        paymentRecords: fresh.paymentRecords,
+        itemsMap: fresh.itemsMap,
+        startDate,
+        endDate,
+      });
+      if (!freshCalculations) return;
+
+      const filename = `customer-ledger-${fresh.customer.name.replace(/\s+/g, '-').toLowerCase()}-${format(
+        freshCalculations.start,
+        'yyyyMMdd'
+      )}-${format(freshCalculations.end, 'yyyyMMdd')}.pdf`;
+
+      const blob = createCustomerLedgerPdfBlob(freshCalculations.pdfData);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename,
+      });
+    } catch (err) {
+      console.error('Error sharing customer ledger PDF via WhatsApp:', err);
     } finally {
       setActionLoading(null);
     }
@@ -812,18 +848,18 @@ export function CustomerLedgerModal({
           </div>
 
           {/* Action Footer */}
-          <div className="flex-shrink-0 flex items-center justify-end gap-2 sm:gap-2.5 border-t border-zinc-100 bg-zinc-50/80 p-3.5 sm:p-5">
+          <div className="flex-shrink-0 flex flex-wrap items-center justify-end gap-2 border-t border-zinc-100 bg-zinc-50/80 p-3.5 sm:p-5">
             {viewMode === 'selector' ? (
               <button
                 type="button"
                 onClick={handlePreviewStatement}
                 disabled={actionLoading !== null}
-                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-orange-200 bg-orange-50 text-sm font-bold text-orange-700 hover:bg-orange-100 transition-all disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-xl border border-orange-200 bg-orange-50 text-xs sm:text-sm font-bold text-orange-700 hover:bg-orange-100 transition-all disabled:opacity-50 whitespace-nowrap"
               >
                 {actionLoading === 'preview' ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin text-orange-600" />
-                    <span>Updating calculations...</span>
+                    <span>Updating...</span>
                   </>
                 ) : (
                   <>
@@ -837,12 +873,12 @@ export function CustomerLedgerModal({
                 type="button"
                 onClick={handlePrintPreview}
                 disabled={actionLoading !== null || !ledgerData}
-                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-zinc-200 bg-white text-sm font-bold text-zinc-700 hover:bg-zinc-100 transition-all disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-xl border border-zinc-200 bg-white text-xs sm:text-sm font-bold text-zinc-700 hover:bg-zinc-100 transition-all disabled:opacity-50 whitespace-nowrap"
               >
                 {actionLoading === 'print' ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin text-zinc-600" />
-                    <span>Updating calculations...</span>
+                    <span>Updating...</span>
                   </>
                 ) : (
                   <>
@@ -853,24 +889,41 @@ export function CustomerLedgerModal({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={handleDownloadPdf}
-              disabled={actionLoading !== null || !ledgerData}
-              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-orange-500 text-sm font-bold text-white shadow-lg shadow-orange-500/20 hover:bg-orange-600 transition-all disabled:opacity-50"
-            >
-              {actionLoading === 'download' ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin text-white" />
-                  <span>Updating calculations...</span>
-                </>
-              ) : (
-                <>
-                  <Download className="h-4 w-4" />
-                  <span>Download PDF</span>
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-2 flex-1 sm:flex-none">
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                disabled={actionLoading !== null || !ledgerData}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 sm:px-5 py-2.5 rounded-xl bg-orange-500 text-xs sm:text-sm font-bold text-white shadow-lg shadow-orange-500/20 hover:bg-orange-600 transition-all disabled:opacity-50 whitespace-nowrap"
+              >
+                {actionLoading === 'download' ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin text-white" />
+                    <span>Updating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4 shrink-0" />
+                    <span>Download PDF</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleShareWhatsApp}
+                disabled={actionLoading !== null || !ledgerData}
+                title="Share PDF via WhatsApp"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 sm:px-4 py-2.5 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] text-xs sm:text-sm font-bold text-white shadow-lg shadow-emerald-500/20 transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {actionLoading === 'whatsapp' ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-white shrink-0" />
+                ) : (
+                  <WhatsAppIcon className="h-4 w-4 shrink-0" />
+                )}
+                <span>WhatsApp</span>
+              </button>
+            </div>
           </div>
         </motion.div>
       </div>

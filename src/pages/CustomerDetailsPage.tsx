@@ -48,10 +48,13 @@ import { Customer, PaymentRecord, Sale, CustomerReturn, Item } from '../types';
 import { formatCurrency, formatStatCurrency } from '../utils/currency';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import {
+  createTablePdfBlob,
   downloadExcelWorkbook,
   downloadTablePdf,
   printHtml,
 } from '../utils/reporting';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { WhatsAppIcon } from '../components/WhatsAppIcon';
 import { CustomerLedgerModal } from '../components/CustomerLedgerModal';
 import { RollingRepurchaseStatus } from '../components/repurchase/RollingRepurchaseStatus';
 import { CustomerReorderTimelineTable } from '../components/repurchase/CustomerReorderTimelineTable';
@@ -149,6 +152,7 @@ export default function CustomerDetailsPage() {
   // Modals
   const [isLedgerModalOpen, setIsLedgerModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
 
   // Manual Entry Creation Modal (Collect Payment / Add Due / Reduce Balance)
   const [isActionModalOpen, setIsActionModalOpen] = useState(false);
@@ -1056,6 +1060,42 @@ export default function CustomerDetailsPage() {
     );
   };
 
+  const handleSharePdfWhatsApp = async () => {
+    if (!customer || !currentOrg || isSharingWhatsApp) return;
+    setIsSharingWhatsApp(true);
+    try {
+      const filename = `customer-transactions-${customer.name.replace(/\s+/g, '-').toLowerCase()}.pdf`;
+      const blob = createTablePdfBlob(
+        'Customer Transaction History Feed',
+        [
+          `Customer: ${customer.name}`,
+          `Current Outstanding Due: ${formatCurrency(customer.balance, currentOrg.settings.currency)}`,
+          `Total Activities: ${filteredActivities.length}`,
+        ],
+        ['Date & Time', 'Event Type', 'Direction', 'Amount', 'Balance After', 'Note', 'Reference'],
+        filteredActivities.map((entry) => [
+          format(entry.timestamp, 'dd MMM yyyy HH:mm'),
+          entry.badgeLabel,
+          entry.tone === 'increase' ? 'Added' : 'Reduced',
+          formatCurrency(entry.amount, currentOrg.settings.currency),
+          formatCurrency(entry.balanceAfter || 0, currentOrg.settings.currency),
+          entry.note,
+          entry.reference,
+        ])
+      );
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename,
+      });
+    } catch (err) {
+      console.error('Error sharing customer transactions PDF via WhatsApp:', err);
+      notifyError('Failed to share PDF via WhatsApp');
+    } finally {
+      setIsSharingWhatsApp(false);
+    }
+  };
+
   const handlePrint = () => {
     if (!customer || !currentOrg) return;
     const rows = filteredActivities
@@ -1200,14 +1240,30 @@ export default function CustomerDetailsPage() {
             <FileText className="h-3.5 w-3.5" />
             Print
           </button>
-          <button
-            type="button"
-            onClick={handleExportPdf}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3 py-2 text-xs font-medium text-white hover:bg-zinc-800 transition-colors shadow-2xs"
-          >
-            <Download className="h-3.5 w-3.5" />
-            PDF
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportPdf}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3 py-2 text-xs font-medium text-white hover:bg-zinc-800 transition-colors shadow-2xs whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              PDF
+            </button>
+            <button
+              type="button"
+              onClick={handleSharePdfWhatsApp}
+              disabled={isSharingWhatsApp}
+              title="Share PDF via WhatsApp"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1fb85a] transition-colors shadow-2xs disabled:opacity-60 whitespace-nowrap"
+            >
+              {isSharingWhatsApp ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : (
+                <WhatsAppIcon className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>WhatsApp</span>
+            </button>
+          </div>
           <button
             type="button"
             onClick={handleExportExcel}

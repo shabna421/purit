@@ -91,7 +91,7 @@ function escapeCsvCell(value: CsvCell) {
   return stringValue;
 }
 
-function downloadBlob(blob: Blob, filename: string) {
+export function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -261,8 +261,7 @@ function fitPdfCell(value: CsvCell, width: number) {
   return stringValue.padEnd(width, ' ');
 }
 
-export function downloadTablePdf(
-  filename: string,
+export function createTablePdfBlob(
   title: string,
   summaryLines: string[],
   headers: string[],
@@ -285,7 +284,17 @@ export function downloadTablePdf(
     ),
   ];
 
-  downloadSimplePdf(filename, title, [...summaryLines, '', ...tableLines]);
+  return buildSimplePdfBlob(title, [...summaryLines, '', ...tableLines]);
+}
+
+export function downloadTablePdf(
+  filename: string,
+  title: string,
+  summaryLines: string[],
+  headers: string[],
+  rows: CsvCell[][]
+) {
+  downloadBlob(createTablePdfBlob(title, summaryLines, headers, rows), filename);
 }
 
 export function toAsciiCurrency(value: number, currencyCode = 'INR') {

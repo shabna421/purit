@@ -19,6 +19,8 @@ import { QRCodeSVG } from 'qrcode.react';
 import { openBarcodePrintBlob } from '../utils/barcodePrint';
 import SuperDeleteConfirmModal from '../components/SuperDeleteConfirmModal';
 import { buildInventoryPdfBlob, printPdfBlob, downloadCsv } from '../utils/reporting';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 const emptyItemForm = {
   name: '',
@@ -38,10 +40,30 @@ export default function ItemsPage() {
   const { success, error: notifyError } = useNotifications();
   const { items: rawItems, categories, locations, purchases, suppliers, loading, refreshData } = useRealtimeData();
 
+  const [sharingInventoryWhatsApp, setSharingInventoryWhatsApp] = useState(false);
+
   const handlePrintInventoryReport = () => {
     if (!currentOrg) return;
     const blob = buildInventoryPdfBlob(currentOrg.name, items, categories);
     printPdfBlob(blob, `inventory-status-report.pdf`);
+  };
+
+  const handleShareInventoryWhatsApp = async () => {
+    if (!currentOrg || sharingInventoryWhatsApp) return;
+    setSharingInventoryWhatsApp(true);
+    try {
+      const blob = buildInventoryPdfBlob(currentOrg.name, items, categories);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename: 'inventory-status-report.pdf',
+      });
+    } catch (err) {
+      console.error('Error sharing inventory PDF via WhatsApp:', err);
+      notifyError('Failed to share PDF via WhatsApp');
+    } finally {
+      setSharingInventoryWhatsApp(false);
+    }
   };
 
   const handleExportInventoryCsv = () => {
@@ -365,13 +387,30 @@ export default function ItemsPage() {
           <p className="text-sm text-zinc-500">Manage your product catalog, stock value, and replenishment risks.</p>
         </div>
         <div className="flex flex-col gap-3 sm:flex-row">
-          <button
-            onClick={handlePrintInventoryReport}
-            className="flex items-center justify-center gap-2 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 rounded-xl font-medium hover:bg-zinc-50 transition-all"
-          >
-            <Printer className="w-4 h-4" />
-            Print Report (PDF)
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handlePrintInventoryReport}
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 bg-white border border-zinc-200 text-zinc-700 rounded-xl text-sm font-medium hover:bg-zinc-50 transition-all whitespace-nowrap"
+            >
+              <Printer className="w-4 h-4 shrink-0" />
+              Print Report (PDF)
+            </button>
+            <button
+              type="button"
+              onClick={handleShareInventoryWhatsApp}
+              disabled={sharingInventoryWhatsApp}
+              title="Share Inventory PDF via WhatsApp"
+              className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-xl text-sm font-semibold transition-all disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {sharingInventoryWhatsApp ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              ) : (
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
+              )}
+              <span>WhatsApp</span>
+            </button>
+          </div>
           <button
             onClick={handleExportInventoryCsv}
             className="flex items-center justify-center gap-2 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 rounded-xl font-medium hover:bg-zinc-50 transition-all"

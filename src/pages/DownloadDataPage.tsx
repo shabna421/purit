@@ -9,11 +9,14 @@ import { formatCurrency } from '../utils/currency';
 import {
   buildSalesExportData,
   buildSalesReportFilename,
+  createSalesReportPdfExport,
   ExportDatePreset,
   exportSalesToPdf,
   filterSalesForExport,
   getPresetDateInputs,
 } from '../utils/excelExport';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
+import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 const PRESET_OPTIONS: Array<{ id: Exclude<ExportDatePreset, 'custom'>; label: string }> = [
   { id: 'today', label: 'Today' },
@@ -37,6 +40,7 @@ export function DownloadDataPage() {
   const [startDate, setStartDate] = useState<string>(initialDates.startDate);
   const [endDate, setEndDate] = useState<string>(initialDates.endDate);
   const [exporting, setExporting] = useState(false);
+  const [sharingWhatsApp, setSharingWhatsApp] = useState(false);
 
   // Cash & Credit PremiumRangeCalendar state
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
@@ -175,6 +179,47 @@ export function DownloadDataPage() {
       notifyError(err?.message || 'Failed to generate PDF file');
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleShareWhatsApp = async () => {
+    if (!isValidRange) {
+      notifyError('Please select and confirm a valid date range first.');
+      return;
+    }
+    if (matchingSales.length === 0) {
+      notifyError('No bills found in the selected date range.');
+      return;
+    }
+
+    setSharingWhatsApp(true);
+    try {
+      const result = createSalesReportPdfExport({
+        sales: matchingSales,
+        customers,
+        items,
+        preset,
+        startDate,
+        endDate,
+        organizationName: currentOrg?.settings?.storeName || currentOrg?.name || 'Purit',
+        organizationSubtitle: currentOrg?.settings?.tagline,
+        sellerPhone: currentOrg?.settings?.phone,
+        sellerEmail: currentOrg?.settings?.email,
+        sellerGstin: currentOrg?.settings?.gstin,
+        currencyCode: currency,
+        deletedCustomerNames: currentOrg?.settings?.deletedCustomerNames,
+        orgId: currentOrg?.id,
+      });
+
+      await sharePdfViaWhatsApp({
+        blob: result.blob,
+        filename: result.filename,
+      });
+    } catch (err: any) {
+      console.error('WhatsApp PDF share failed:', err);
+      notifyError(err?.message || 'Failed to share PDF via WhatsApp');
+    } finally {
+      setSharingWhatsApp(false);
     }
   };
 
@@ -531,20 +576,37 @@ export function DownloadDataPage() {
         </div>
       </section>
 
-      {/* Primary Green Download PDF CTA */}
-      <button
-        type="button"
-        onClick={handleDownload}
-        disabled={loading || exporting || !isValidRange || previewSummary.count === 0}
-        className="w-full inline-flex items-center justify-center gap-2.5 rounded-2xl bg-emerald-600 px-6 py-4 text-base font-bold text-white shadow-lg shadow-emerald-200/70 transition-all hover:bg-emerald-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
-      >
-        {exporting ? (
-          <Loader2 className="h-5 w-5 animate-spin" />
-        ) : (
-          <Download className="h-5 w-5" />
-        )}
-        <span>{exporting ? 'Generating PDF...' : 'Download PDF'}</span>
-      </button>
+      {/* Primary Download PDF + WhatsApp Share CTAs */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={handleDownload}
+          disabled={loading || exporting || sharingWhatsApp || !isValidRange || previewSummary.count === 0}
+          className="flex-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 sm:px-6 py-4 text-sm sm:text-base font-bold text-white shadow-lg shadow-emerald-200/70 transition-all hover:bg-emerald-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none whitespace-nowrap"
+        >
+          {exporting ? (
+            <Loader2 className="h-5 w-5 animate-spin shrink-0" />
+          ) : (
+            <Download className="h-5 w-5 shrink-0" />
+          )}
+          <span>{exporting ? 'Generating PDF...' : 'Download PDF'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleShareWhatsApp}
+          disabled={loading || exporting || sharingWhatsApp || !isValidRange || previewSummary.count === 0}
+          title="Share PDF via WhatsApp"
+          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-[#25D366] px-4 sm:px-6 py-4 text-sm sm:text-base font-bold text-white shadow-lg shadow-emerald-200/70 transition-all hover:bg-[#1fb85a] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none whitespace-nowrap"
+        >
+          {sharingWhatsApp ? (
+            <Loader2 className="h-5 w-5 animate-spin shrink-0" />
+          ) : (
+            <WhatsAppIcon className="h-5 w-5 shrink-0" />
+          )}
+          <span>WhatsApp</span>
+        </button>
+      </div>
     </div>
   );
 }
