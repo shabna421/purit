@@ -32,6 +32,7 @@ import {
   Droplets,
   Repeat,
   FileSpreadsheet,
+  HandCoins,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AppSelect } from './components/AppSelect';
@@ -62,6 +63,7 @@ import { ProductInsightsPage } from './pages/ProductInsightsPage';
 import DispensersPage from './pages/DispensersPage';
 import ReorderPage from './pages/ReorderPage';
 import DownloadDataPage from './pages/DownloadDataPage';
+import CollectionsPage from './pages/CollectionsPage';
 
 type BeforeInstallPromptEvent = Event & {
   prompt: () => Promise<void>;
@@ -87,6 +89,7 @@ const navEntries: NavEntry[] = [
   { icon: Building2, label: 'Suppliers', to: '/suppliers', requires: 'purchases' },
   { icon: Wallet, label: 'Expense Tracker', to: '/expenses', requires: 'expenseTracker' },
   { icon: Plus, label: 'Purchases', to: '/purchases', requires: 'purchases' },
+  { icon: HandCoins, label: 'Collections', to: '/collections' },
   { icon: History, label: 'Transactions', to: '/transactions' },
   { icon: Truck, label: 'Trucks', to: '/trucks', requires: 'truckInventory' },
   { icon: RotateCcw, label: 'Returns', to: '/returns', requires: 'returns' },
@@ -158,6 +161,7 @@ function MobileFooterNav({
           onClick={onMore}
           className={`flex flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2 text-[11px] font-medium transition-all ${
             activePath.startsWith('/transactions') ||
+            activePath.startsWith('/collections') ||
             activePath.startsWith('/customers') ||
             activePath.startsWith('/expenses') ||
             activePath.startsWith('/reports') ||
@@ -629,6 +633,7 @@ function MainContent() {
         <Route path="/trucks/:id/stock" element={isAllowed('truckInventory') ? <TruckStockPage /> : <Navigate to="/" replace />} />
         <Route path="/returns" element={isAllowed('returns') ? <ReturnsPage /> : <Navigate to="/" replace />} />
         <Route path="/damages" element={isAllowed('damages') ? <DamagesPage /> : <Navigate to="/" replace />} />
+        <Route path="/collections" element={<CollectionsPage />} />
         <Route path="/transactions" element={<TransactionsPage />} />
         <Route path="/sales-report" element={<SalesReportPage />} />
         <Route path="/product-insights" element={<ProductInsightsPage />} />
