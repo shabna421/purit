@@ -9,7 +9,7 @@ import { format } from 'date-fns';
 import { getItemDisplayName, getItemSkuLabel } from '../utils/items';
 import { resolveSaleCustomerDisplayName } from '../utils/customers';
 import { createInvoicePdfBlob, downloadInvoicePdf, printPdfBlob } from '../utils/reporting';
-import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 function formatQuantity(value: number) {
@@ -156,7 +156,7 @@ export const InvoicePage: React.FC = () => {
   const sellerEmail = currentOrg?.settings?.email || 'support@purit.com';
   const sellerGstin = currentOrg?.settings?.gstin || '32ABCDE1234F1Z5';
 
-  const [actionLoading, setActionLoading] = useState<'download' | 'print' | null>(null);
+  const [actionLoading, setActionLoading] = useState<'download' | 'print' | 'whatsapp' | null>(null);
 
   const fetchFreshInvoiceSnapshotAndRecalculate = async () => {
     if (!currentOrg || !id) return null;
@@ -303,13 +303,31 @@ export const InvoicePage: React.FC = () => {
     }
   };
 
-  const handleShareWhatsApp = () => {
-    if (!sale) return;
-    const invoiceUrl = buildAppUrl(`/sales/${encodeURIComponent(sale.id)}/invoice`);
-    openWhatsAppPdfLink({
-      phone: customer?.phone,
-      url: invoiceUrl,
-    });
+  const handleShareWhatsApp = async () => {
+    if (actionLoading) return;
+    setActionLoading('whatsapp');
+    try {
+      const freshSnapshot = await fetchFreshInvoiceSnapshotAndRecalculate();
+      if (!freshSnapshot) return;
+
+      const pdfData = buildInvoicePdfDataFromSnapshot(freshSnapshot);
+      if (!pdfData) return;
+
+      const filename = freshSnapshot.sale.isGstBill && freshSnapshot.sale.gstBillNumber
+        ? `invoice-${freshSnapshot.sale.gstBillNumber}.pdf`
+        : `invoice-${freshSnapshot.sale.id.slice(-8).toUpperCase()}.pdf`;
+
+      const blob = createInvoicePdfBlob(pdfData);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename,
+      });
+    } catch (err) {
+      console.error('Error sharing invoice PDF via WhatsApp:', err);
+    } finally {
+      setActionLoading(null);
+    }
   };
 
   if (loading) {
@@ -368,68 +386,75 @@ export const InvoicePage: React.FC = () => {
           <ArrowLeft className="w-4 h-4" />
           Back
         </button>
-        <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+        <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-3 w-full sm:w-auto flex-nowrap sm:flex-wrap">
           {/* Old Balance Option */}
-          <label className="inline-flex items-center gap-2 px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 cursor-pointer transition-colors shadow-2xs select-none">
+          <label className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium text-gray-700 hover:bg-gray-50 cursor-pointer transition-colors shadow-2xs select-none whitespace-nowrap shrink-0">
             <input
               type="checkbox"
               checked={includeOldBalance}
               onChange={(e) => handleToggleOldBalance(e.target.checked)}
-              className="w-4 h-4 rounded text-orange-500 focus:ring-orange-400 border-gray-300 cursor-pointer accent-orange-500"
+              className="w-4 h-4 rounded text-orange-500 focus:ring-orange-400 border-gray-300 cursor-pointer accent-orange-500 shrink-0"
             />
             <span className="text-xs sm:text-sm font-semibold text-gray-800">Old Balance</span>
           </label>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button 
+                type="button"
+                onClick={handleDownload}
+                disabled={actionLoading !== null}
+                title="Download PDF"
+                aria-label="Download PDF"
+                className="flex items-center justify-center gap-1.5 p-2 sm:px-4 sm:py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {actionLoading === 'download' ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-orange-500 shrink-0" />
+                    <span className="hidden sm:inline">Updating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-4 h-4 shrink-0" />
+                    <span className="hidden sm:inline">Download PDF</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleShareWhatsApp}
+                disabled={actionLoading !== null}
+                title="Share invoice PDF via WhatsApp"
+                aria-label="Share invoice PDF via WhatsApp"
+                className="flex items-center justify-center gap-1.5 p-2 sm:px-4 sm:py-2 border border-transparent bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {actionLoading === 'whatsapp' ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-white shrink-0" />
+                ) : (
+                  <WhatsAppIcon className="w-4 h-4 shrink-0" />
+                )}
+                <span className="hidden sm:inline">WhatsApp</span>
+              </button>
+            </div>
             <button 
               type="button"
-              onClick={handleDownload}
+              onClick={handlePrint}
               disabled={actionLoading !== null}
-              title="Download PDF"
-              aria-label="Download PDF"
-              className="flex items-center justify-center sm:gap-1.5 px-2.5 sm:px-4 py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-60 whitespace-nowrap"
+              className="flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 bg-white border border-gray-200 rounded-lg text-xs sm:text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
             >
-              {actionLoading === 'download' ? (
+              {actionLoading === 'print' ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-orange-500 shrink-0" />
-                  <span className="hidden sm:inline">Updating...</span>
+                  <span className="hidden sm:inline">Updating calculations...</span>
+                  <span className="sm:hidden">Updating...</span>
                 </>
               ) : (
                 <>
-                  <Download className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">Download PDF</span>
+                  <Printer className="w-4 h-4 shrink-0" />
+                  <span>Print PDF</span>
                 </>
               )}
             </button>
-            <button
-              type="button"
-              onClick={handleShareWhatsApp}
-              disabled={actionLoading !== null}
-              title="Send invoice link via WhatsApp"
-              aria-label="Send invoice link via WhatsApp"
-              className="flex items-center justify-center sm:gap-1.5 px-2.5 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
-            >
-              <WhatsAppIcon className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">WhatsApp</span>
-            </button>
           </div>
-          <button 
-            type="button"
-            onClick={handlePrint}
-            disabled={actionLoading !== null}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-60"
-          >
-            {actionLoading === 'print' ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-orange-500" />
-                <span>Updating calculations...</span>
-              </>
-            ) : (
-              <>
-                <Printer className="w-4 h-4" />
-                <span>Print PDF</span>
-              </>
-            )}
-          </button>
         </div>
       </div>
 

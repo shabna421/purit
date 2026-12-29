@@ -40,8 +40,8 @@ import { useRealtimeData } from '../contexts/RealtimeDataContext';
 import { useNotifications } from '../notifications';
 import { ExpenseEntry, User } from '../types';
 import { formatCurrency } from '../utils/currency';
-import { downloadExcelWorkbook, downloadTablePdf, printHtml } from '../utils/reporting';
-import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
+import { createTablePdfBlob, downloadExcelWorkbook, downloadTablePdf, printHtml } from '../utils/reporting';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 import { AppSelect } from '../components/AppSelect';
 import {
@@ -76,6 +76,7 @@ export default function ExpenseTrackerPage() {
   const [selectedCategory, setSelectedCategory] = useState<'all' | ExpenseEntry['category']>('all');
   const [selectedRange, setSelectedRange] = useState<{ start: string; end: string }>({ start: '', end: '' });
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+  const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
   const [editingEntry, setEditingEntry] = useState<ExpenseEntry | null>(null);
   const [deletingEntryId, setDeletingEntryId] = useState<string | null>(null);
   const [deleteEntry, setDeleteEntry] = useState<ExpenseEntry | null>(null);
@@ -345,10 +346,55 @@ export default function ExpenseTrackerPage() {
     setIsExportMenuOpen(false);
   };
 
-  const handleSharePdfWhatsApp = () => {
-    setIsExportMenuOpen(false);
-    const expenseUrl = buildAppUrl('/expenses');
-    openWhatsAppPdfLink({ url: expenseUrl });
+  const handleSharePdfWhatsApp = async () => {
+    if (!currentOrg || isSharingWhatsApp) return;
+    if (filteredEntries.length === 0) {
+      notifyError('No expense entries match the current filters.');
+      setIsExportMenuOpen(false);
+      return;
+    }
+
+    setIsSharingWhatsApp(true);
+    try {
+      const periodLabel =
+        selectedRange.start && selectedRange.end
+          ? `${selectedRange.start} to ${selectedRange.end}`
+          : 'All Dates';
+      const filterLabel = [
+        periodLabel,
+        selectedCategory === 'all' ? 'All Categories' : selectedCategory,
+        selectedType === 'all' ? 'All Types' : selectedType,
+      ].join(' | ');
+
+      const blob = createTablePdfBlob(
+        'Expense Tracker Report',
+        [
+          `Filters: ${filterLabel}`,
+          `Transactions: ${summary.filteredCount}`,
+          `Total Amount: ${formatCurrency(summary.filteredTotal, currentOrg.settings.currency)}`,
+        ],
+        ['Date', 'Name / Reason', 'Category', 'Type', 'Amount', 'Remark'],
+        exportRows.map((row) => [
+          row[0],
+          row[1],
+          row[2],
+          row[3],
+          formatCurrency(Number(row[4]), currentOrg.settings.currency),
+          row[5],
+        ])
+      );
+
+      setIsExportMenuOpen(false);
+      await sharePdfViaWhatsApp({
+        blob,
+        filename: 'expense-tracker-report.pdf',
+      });
+    } catch (err) {
+      console.error('Error sharing expense PDF via WhatsApp:', err);
+      notifyError('Failed to share PDF via WhatsApp.');
+    } finally {
+      setIsSharingWhatsApp(false);
+    }
   };
 
   const handlePrint = () => {
@@ -467,10 +513,15 @@ export default function ExpenseTrackerPage() {
                     <button
                       type="button"
                       onClick={handleSharePdfWhatsApp}
-                      title="Send expense report link via WhatsApp"
-                      className="inline-flex shrink-0 items-center justify-center gap-1 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] px-2.5 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                      disabled={isSharingWhatsApp}
+                      title="Share Expense PDF via WhatsApp"
+                      className="inline-flex shrink-0 items-center justify-center gap-1 rounded-xl bg-[#25D366] hover:bg-[#1fb85a] px-2.5 py-2.5 text-xs font-semibold text-white transition-colors disabled:opacity-60 whitespace-nowrap"
                     >
-                      <WhatsAppIcon className="h-3.5 w-3.5 shrink-0" />
+                      {isSharingWhatsApp ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <WhatsAppIcon className="h-3.5 w-3.5 shrink-0" />
+                      )}
                       <span>Share</span>
                     </button>
                   </div>

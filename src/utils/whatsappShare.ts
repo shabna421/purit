@@ -1,51 +1,49 @@
-export interface OpenWhatsAppPdfLinkOptions {
-  phone?: string | null;
-  url: string;
+import { downloadBlob } from './reporting';
+
+export interface SharePdfViaWhatsAppOptions {
+  blob: Blob;
+  filename: string;
 }
 
-/**
- * Cleans a phone number into digits suitable for `https://wa.me/<phone>`.
- * - Strips all non-digit characters.
- * - Normalizes 11-digit numbers starting with `0` and 10-digit local Indian numbers to `91...`.
- */
-export function cleanPhoneForWhatsApp(phone?: string | null): string {
-  if (!phone) return '';
-  let digits = phone.replace(/\D/g, '');
-  if (!digits) return '';
-
-  if (digits.length === 11 && digits.startsWith('0')) {
-    digits = digits.slice(1);
-  }
-  if (digits.length === 10) {
-    digits = `91${digits}`;
-  }
-
-  return digits;
+export interface SharePdfResult {
+  mode: 'native' | 'fallback' | 'cancelled';
 }
 
-/**
- * Builds an absolute URL rooted at the current app origin.
- */
-export function buildAppUrl(path: string): string {
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-  return `${origin}${normalizedPath}`;
-}
+export async function sharePdfViaWhatsApp({
+  blob,
+  filename,
+}: SharePdfViaWhatsAppOptions): Promise<SharePdfResult> {
+  const pdfFile = new File([blob], filename, { type: 'application/pdf' });
 
-/**
- * Opens WhatsApp directly via `wa.me` with ONLY the direct link to view/download the PDF
- * (no summary text, no native Web Share API / share sheet picker).
- */
-export function openWhatsAppPdfLink({ phone, url }: OpenWhatsAppPdfLinkOptions): string {
-  const cleanedPhone = cleanPhoneForWhatsApp(phone);
-  const encodedText = encodeURIComponent(url);
-  const whatsappUrl = cleanedPhone
-    ? `https://wa.me/${cleanedPhone}?text=${encodedText}`
-    : `https://wa.me/?text=${encodedText}`;
+  const canNativeShareFile =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function' &&
+    (() => {
+      try {
+        return navigator.canShare({ files: [pdfFile] });
+      } catch {
+        return false;
+      }
+    })();
 
-  if (typeof window !== 'undefined') {
-    window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+  if (canNativeShareFile) {
+    try {
+      await navigator.share({
+        files: [pdfFile],
+      });
+      return { mode: 'native' };
+    } catch (error: any) {
+      if (error?.name === 'AbortError') {
+        return { mode: 'cancelled' };
+      }
+      // Fall through to direct PDF download if native share fails unexpectedly
+      console.warn('Native PDF share failed, falling back to direct download:', error);
+    }
   }
 
-  return whatsappUrl;
+  // Fallback for desktop / browsers without file-sharing support:
+  // download the PDF directly without opening a pre-filled WhatsApp message.
+  downloadBlob(blob, filename);
+  return { mode: 'fallback' };
 }

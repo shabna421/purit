@@ -19,7 +19,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { openBarcodePrintBlob } from '../utils/barcodePrint';
 import SuperDeleteConfirmModal from '../components/SuperDeleteConfirmModal';
 import { buildInventoryPdfBlob, printPdfBlob, downloadCsv } from '../utils/reporting';
-import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 const emptyItemForm = {
@@ -40,15 +40,30 @@ export default function ItemsPage() {
   const { success, error: notifyError } = useNotifications();
   const { items: rawItems, categories, locations, purchases, suppliers, loading, refreshData } = useRealtimeData();
 
+  const [sharingInventoryWhatsApp, setSharingInventoryWhatsApp] = useState(false);
+
   const handlePrintInventoryReport = () => {
     if (!currentOrg) return;
     const blob = buildInventoryPdfBlob(currentOrg.name, items, categories);
     printPdfBlob(blob, `inventory-status-report.pdf`);
   };
 
-  const handleShareInventoryWhatsApp = () => {
-    const inventoryUrl = buildAppUrl('/items');
-    openWhatsAppPdfLink({ url: inventoryUrl });
+  const handleShareInventoryWhatsApp = async () => {
+    if (!currentOrg || sharingInventoryWhatsApp) return;
+    setSharingInventoryWhatsApp(true);
+    try {
+      const blob = buildInventoryPdfBlob(currentOrg.name, items, categories);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename: 'inventory-status-report.pdf',
+      });
+    } catch (err) {
+      console.error('Error sharing inventory PDF via WhatsApp:', err);
+      notifyError('Failed to share PDF via WhatsApp');
+    } finally {
+      setSharingInventoryWhatsApp(false);
+    }
   };
 
   const handleExportInventoryCsv = () => {
@@ -384,10 +399,15 @@ export default function ItemsPage() {
             <button
               type="button"
               onClick={handleShareInventoryWhatsApp}
-              title="Send inventory report link via WhatsApp"
-              className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-xl text-sm font-semibold transition-all whitespace-nowrap shrink-0"
+              disabled={sharingInventoryWhatsApp}
+              title="Share Inventory PDF via WhatsApp"
+              className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-xl text-sm font-semibold transition-all disabled:opacity-60 whitespace-nowrap shrink-0"
             >
-              <WhatsAppIcon className="w-4 h-4 shrink-0" />
+              {sharingInventoryWhatsApp ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              ) : (
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
+              )}
               <span>WhatsApp</span>
             </button>
           </div>

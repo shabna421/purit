@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import { format, isSameDay, parseISO, startOfDay, startOfMonth } from 'date-fns';
 import { Calendar, Download, FileText, Loader2, Receipt, Table2 } from 'lucide-react';
 import { PremiumRangeCalendar } from '../components/PremiumRangeCalendar';
@@ -10,12 +9,13 @@ import { formatCurrency } from '../utils/currency';
 import {
   buildSalesExportData,
   buildSalesReportFilename,
+  createSalesReportPdfExport,
   ExportDatePreset,
   exportSalesToPdf,
   filterSalesForExport,
   getPresetDateInputs,
 } from '../utils/excelExport';
-import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 const PRESET_OPTIONS: Array<{ id: Exclude<ExportDatePreset, 'custom'>; label: string }> = [
@@ -35,25 +35,12 @@ export function DownloadDataPage() {
   const { sales, customers, items, loading } = useRealtimeData();
   const { success, error: notifyError } = useNotifications();
 
-  const [searchParams] = useSearchParams();
-  const initialPresetParam = searchParams.get('preset') as ExportDatePreset | null;
-  const initialStartParam = searchParams.get('start');
-  const initialEndParam = searchParams.get('end');
-  const validPreset =
-    initialPresetParam && ['today', 'this_month', 'all_time', 'custom'].includes(initialPresetParam)
-      ? initialPresetParam
-      : 'this_month';
-
-  const initialDates = useMemo(() => {
-    if (validPreset === 'custom' && initialStartParam && initialEndParam) {
-      return { startDate: initialStartParam, endDate: initialEndParam };
-    }
-    return getPresetDateInputs(validPreset === 'custom' ? 'this_month' : validPreset);
-  }, []);
-  const [preset, setPreset] = useState<ExportDatePreset>(validPreset);
+  const initialDates = useMemo(() => getPresetDateInputs('this_month'), []);
+  const [preset, setPreset] = useState<ExportDatePreset>('this_month');
   const [startDate, setStartDate] = useState<string>(initialDates.startDate);
   const [endDate, setEndDate] = useState<string>(initialDates.endDate);
   const [exporting, setExporting] = useState(false);
+  const [sharingWhatsApp, setSharingWhatsApp] = useState(false);
 
   // Cash & Credit PremiumRangeCalendar state
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
@@ -195,16 +182,45 @@ export function DownloadDataPage() {
     }
   };
 
-  const handleShareWhatsApp = () => {
+  const handleShareWhatsApp = async () => {
     if (!isValidRange) {
       notifyError('Please select and confirm a valid date range first.');
       return;
     }
-    const params = new URLSearchParams({ preset });
-    if (startDate) params.set('start', startDate);
-    if (endDate) params.set('end', endDate);
-    const reportUrl = buildAppUrl(`/download-data?${params.toString()}`);
-    openWhatsAppPdfLink({ url: reportUrl });
+    if (matchingSales.length === 0) {
+      notifyError('No bills found in the selected date range.');
+      return;
+    }
+
+    setSharingWhatsApp(true);
+    try {
+      const result = createSalesReportPdfExport({
+        sales: matchingSales,
+        customers,
+        items,
+        preset,
+        startDate,
+        endDate,
+        organizationName: currentOrg?.settings?.storeName || currentOrg?.name || 'Purit',
+        organizationSubtitle: currentOrg?.settings?.tagline,
+        sellerPhone: currentOrg?.settings?.phone,
+        sellerEmail: currentOrg?.settings?.email,
+        sellerGstin: currentOrg?.settings?.gstin,
+        currencyCode: currency,
+        deletedCustomerNames: currentOrg?.settings?.deletedCustomerNames,
+        orgId: currentOrg?.id,
+      });
+
+      await sharePdfViaWhatsApp({
+        blob: result.blob,
+        filename: result.filename,
+      });
+    } catch (err: any) {
+      console.error('WhatsApp PDF share failed:', err);
+      notifyError(err?.message || 'Failed to share PDF via WhatsApp');
+    } finally {
+      setSharingWhatsApp(false);
+    }
   };
 
   return (
@@ -560,12 +576,12 @@ export function DownloadDataPage() {
         </div>
       </section>
 
-      {/* Primary Download PDF + WhatsApp Link CTAs */}
+      {/* Primary Download PDF + WhatsApp Share CTAs */}
       <div className="flex items-center gap-2">
         <button
           type="button"
           onClick={handleDownload}
-          disabled={loading || exporting || !isValidRange || previewSummary.count === 0}
+          disabled={loading || exporting || sharingWhatsApp || !isValidRange || previewSummary.count === 0}
           className="flex-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 sm:px-6 py-4 text-sm sm:text-base font-bold text-white shadow-lg shadow-emerald-200/70 transition-all hover:bg-emerald-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none whitespace-nowrap"
         >
           {exporting ? (
@@ -579,11 +595,15 @@ export function DownloadDataPage() {
         <button
           type="button"
           onClick={handleShareWhatsApp}
-          disabled={loading || exporting || !isValidRange || previewSummary.count === 0}
-          title="Send report link via WhatsApp"
+          disabled={loading || exporting || sharingWhatsApp || !isValidRange || previewSummary.count === 0}
+          title="Share PDF via WhatsApp"
           className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-[#25D366] px-4 sm:px-6 py-4 text-sm sm:text-base font-bold text-white shadow-lg shadow-emerald-200/70 transition-all hover:bg-[#1fb85a] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none whitespace-nowrap"
         >
-          <WhatsAppIcon className="h-5 w-5 shrink-0" />
+          {sharingWhatsApp ? (
+            <Loader2 className="h-5 w-5 animate-spin shrink-0" />
+          ) : (
+            <WhatsAppIcon className="h-5 w-5 shrink-0" />
+          )}
           <span>WhatsApp</span>
         </button>
       </div>

@@ -22,7 +22,7 @@ import { TableDisplayToggle } from '../components/TableDisplayToggle';
 import { useOrgTableDisplayMode } from '../hooks/useOrgTableDisplayMode';
 import { getItemDisplayName } from '../utils/items';
 import { downloadCsv, buildInventoryPdfBlob, printPdfBlob } from '../utils/reporting';
-import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 
 type ReportType = 'sales' | 'purchases' | 'stock' | 'receivables' | 'payables';
@@ -40,6 +40,7 @@ export const ReportsPage: React.FC = () => {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [sharingWhatsApp, setSharingWhatsApp] = useState(false);
   const { tableDisplayMode, setTableDisplayMode, savingTableDisplayMode } = useOrgTableDisplayMode();
 
   const handleExportReport = () => {
@@ -106,9 +107,22 @@ export const ReportsPage: React.FC = () => {
     printPdfBlob(blob, `inventory-status-report.pdf`);
   };
 
-  const handleShareStockPdfWhatsApp = () => {
-    const reportUrl = buildAppUrl('/reports');
-    openWhatsAppPdfLink({ url: reportUrl });
+  const handleShareStockPdfWhatsApp = async () => {
+    if (!currentOrg || sharingWhatsApp) return;
+    setSharingWhatsApp(true);
+    try {
+      const activeItems = items.filter((item) => !item.isDeleted);
+      const blob = buildInventoryPdfBlob(currentOrg.name, activeItems);
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename: 'inventory-status-report.pdf',
+      });
+    } catch (err) {
+      console.error('Error sharing stock PDF via WhatsApp:', err);
+    } finally {
+      setSharingWhatsApp(false);
+    }
   };
 
   useEffect(() => {
@@ -462,10 +476,15 @@ export const ReportsPage: React.FC = () => {
               <button
                 type="button"
                 onClick={handleShareStockPdfWhatsApp}
-                title="Send stock report link via WhatsApp"
-                className="flex items-center gap-1.5 px-3 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap"
+                disabled={sharingWhatsApp}
+                title="Share Stock PDF via WhatsApp"
+                className="flex items-center gap-1.5 px-3 sm:px-4 py-2 bg-[#25D366] hover:bg-[#1fb85a] text-white rounded-lg text-xs sm:text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
               >
-                <WhatsAppIcon className="w-4 h-4 shrink-0" />
+                {sharingWhatsApp ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <WhatsAppIcon className="w-4 h-4 shrink-0" />
+                )}
                 <span>WhatsApp</span>
               </button>
             </div>

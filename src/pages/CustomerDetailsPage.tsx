@@ -48,11 +48,12 @@ import { Customer, PaymentRecord, Sale, CustomerReturn, Item } from '../types';
 import { formatCurrency, formatStatCurrency } from '../utils/currency';
 import { formatNumericInput, parseNumericInput } from '../utils/numbers';
 import {
+  createTablePdfBlob,
   downloadExcelWorkbook,
   downloadTablePdf,
   printHtml,
 } from '../utils/reporting';
-import { buildAppUrl, openWhatsAppPdfLink } from '../utils/whatsappShare';
+import { sharePdfViaWhatsApp } from '../utils/whatsappShare';
 import { WhatsAppIcon } from '../components/WhatsAppIcon';
 import { CustomerLedgerModal } from '../components/CustomerLedgerModal';
 import { RollingRepurchaseStatus } from '../components/repurchase/RollingRepurchaseStatus';
@@ -149,18 +150,9 @@ export default function CustomerDetailsPage() {
   }, []);
 
   // Modals
-  const ledgerParam = searchParams.get('ledger') === 'true';
-  const ledgerStartParam = searchParams.get('start') || undefined;
-  const ledgerEndParam = searchParams.get('end') || undefined;
-  const ledgerViewParam = searchParams.get('view') === 'preview' ? 'preview' : undefined;
-  const [isLedgerModalOpen, setIsLedgerModalOpen] = useState(() => ledgerParam);
+  const [isLedgerModalOpen, setIsLedgerModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-
-  useEffect(() => {
-    if (searchParams.get('ledger') === 'true') {
-      setIsLedgerModalOpen(true);
-    }
-  }, [searchParams]);
+  const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
 
   // Manual Entry Creation Modal (Collect Payment / Add Due / Reduce Balance)
   const [isActionModalOpen, setIsActionModalOpen] = useState(false);
@@ -1068,13 +1060,40 @@ export default function CustomerDetailsPage() {
     );
   };
 
-  const handleSharePdfWhatsApp = () => {
-    if (!customer) return;
-    const customerUrl = buildAppUrl(`/customers/${encodeURIComponent(customer.id)}`);
-    openWhatsAppPdfLink({
-      phone: customer.phone,
-      url: customerUrl,
-    });
+  const handleSharePdfWhatsApp = async () => {
+    if (!customer || !currentOrg || isSharingWhatsApp) return;
+    setIsSharingWhatsApp(true);
+    try {
+      const filename = `customer-transactions-${customer.name.replace(/\s+/g, '-').toLowerCase()}.pdf`;
+      const blob = createTablePdfBlob(
+        'Customer Transaction History Feed',
+        [
+          `Customer: ${customer.name}`,
+          `Current Outstanding Due: ${formatCurrency(customer.balance, currentOrg.settings.currency)}`,
+          `Total Activities: ${filteredActivities.length}`,
+        ],
+        ['Date & Time', 'Event Type', 'Direction', 'Amount', 'Balance After', 'Note', 'Reference'],
+        filteredActivities.map((entry) => [
+          format(entry.timestamp, 'dd MMM yyyy HH:mm'),
+          entry.badgeLabel,
+          entry.tone === 'increase' ? 'Added' : 'Reduced',
+          formatCurrency(entry.amount, currentOrg.settings.currency),
+          formatCurrency(entry.balanceAfter || 0, currentOrg.settings.currency),
+          entry.note,
+          entry.reference,
+        ])
+      );
+
+      await sharePdfViaWhatsApp({
+        blob,
+        filename,
+      });
+    } catch (err) {
+      console.error('Error sharing customer transactions PDF via WhatsApp:', err);
+      notifyError('Failed to share PDF via WhatsApp');
+    } finally {
+      setIsSharingWhatsApp(false);
+    }
   };
 
   const handlePrint = () => {
@@ -1233,10 +1252,15 @@ export default function CustomerDetailsPage() {
             <button
               type="button"
               onClick={handleSharePdfWhatsApp}
-              title="Send ledger link via WhatsApp"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1fb85a] transition-colors shadow-2xs whitespace-nowrap"
+              disabled={isSharingWhatsApp}
+              title="Share PDF via WhatsApp"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1fb85a] transition-colors shadow-2xs disabled:opacity-60 whitespace-nowrap"
             >
-              <WhatsAppIcon className="h-3.5 w-3.5 shrink-0" />
+              {isSharingWhatsApp ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : (
+                <WhatsAppIcon className="h-3.5 w-3.5 shrink-0" />
+              )}
               <span>WhatsApp</span>
             </button>
           </div>
@@ -2131,9 +2155,6 @@ export default function CustomerDetailsPage() {
           sales={sales}
           paymentRecords={paymentRecords}
           itemsMap={itemsMap}
-          initialStartDate={ledgerStartParam}
-          initialEndDate={ledgerEndParam}
-          initialViewMode={ledgerViewParam}
         />
       )}
 
